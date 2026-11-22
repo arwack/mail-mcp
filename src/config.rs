@@ -126,6 +126,9 @@ pub struct ServerConfig {
     /// Extra TLS roots (`MAIL_TLS_USE_NATIVE_CERTS`, `MAIL_TLS_CA_BUNDLE`),
     /// added to the bundled Mozilla roots by [`crate::tls::install`].
     pub tls_trust: TlsTrustConfig,
+    /// S/MIME + PGP read-path settings (`MAIL_SMIME_*` / `MAIL_PGP_*`).
+    /// Empty (and thus fully inert) when no account opts in.
+    pub crypto: crate::crypto::CryptoConfig,
 }
 
 /// Opt-in TLS trust anchors on top of the bundled Mozilla roots. Both unset
@@ -251,6 +254,7 @@ impl ServerConfig {
                     .filter(|path| !path.is_empty())
                     .map(PathBuf::from),
             },
+            crypto: crate::crypto::CryptoConfig::load(settings)?,
         })
     }
 
@@ -704,7 +708,7 @@ pub(crate) fn update_check_enabled(settings: &Settings) -> AppResult<bool> {
     parse_bool_setting(settings, "MAIL_UPDATE_CHECK", true)
 }
 
-fn parse_bool_setting(settings: &Settings, key: &str, default: bool) -> AppResult<bool> {
+pub(crate) fn parse_bool_setting(settings: &Settings, key: &str, default: bool) -> AppResult<bool> {
     match setting(settings, key) {
         Some(v) => parse_bool_value(v)
             .ok_or_else(|| AppError::InvalidInput(format!("invalid boolean setting {key}"))),
@@ -777,7 +781,7 @@ fn parse_u16_setting(settings: &Settings, key: &str, default: u16) -> AppResult<
 }
 
 /// Parse a `u64` setting, returning `default` when unset.
-fn parse_u64_setting(settings: &Settings, key: &str, default: u64) -> AppResult<u64> {
+pub(crate) fn parse_u64_setting(settings: &Settings, key: &str, default: u64) -> AppResult<u64> {
     match setting(settings, key) {
         Some(v) => v
             .trim()
@@ -897,6 +901,7 @@ mod tests {
             attachment_upload_dir: None,
             oauth2_token_store: None,
             tls_trust: Default::default(),
+            crypto: crate::crypto::CryptoConfig::default(),
         }
     }
 

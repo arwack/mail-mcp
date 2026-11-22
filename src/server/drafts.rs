@@ -1364,6 +1364,7 @@ mod tests {
             attachment_upload_dir: None,
             oauth2_token_store: None,
             tls_trust: Default::default(),
+            crypto: crate::crypto::CryptoConfig::default(),
         }
     }
 
