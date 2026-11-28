@@ -461,11 +461,17 @@ impl CryptoService {
     /// `Some` only when at least one account opted in; `None` keeps the
     /// server fully inert.
     pub fn opt_new(config: &CryptoConfig) -> Option<Arc<Self>> {
-        if config.has_enabled_account() {
-            Some(Arc::new(Self::new(config)))
-        } else {
-            None
+        if !config.has_enabled_account() {
+            return None;
         }
+        if !Self::signing_backend_available() && config.accounts.values().any(|a| a.sign_default) {
+            tracing::warn!(
+                "MAIL_SMIME_<ID>_SIGN_DEFAULT is set but this platform has \
+                 no S/MIME signing backend yet — default signing is downgraded \
+                 to unsigned (explicit smime_sign: true still fails closed)"
+            );
+        }
+        Some(Arc::new(Self::new(config)))
     }
 
     /// Whether this account opted into any crypto read path.
@@ -479,9 +485,33 @@ impl CryptoService {
     /// (explicit request wins over the account's
     /// `MAIL_SMIME_<ID>_SIGN_DEFAULT`). Cheap probe for the send path so
     /// the unsigned flow stays completely untouched.
+    /// Whether this platform has an S/MIME signing backend (step 1:
+    /// macOS keychain only). Config-driven DEFAULT signing downgrades to
+    /// unsigned on platforms without a backend (Linux until its backend
+    /// exists) — sending must not break there. An EXPLICIT `smime_sign:
+    /// true` still enters the signing path and fails closed with a clear
+    /// message.
+    fn signing_backend_available() -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    /// Resolve the effective sign decision: explicit requests are honored
+    /// (fail-closed downstream), defaults additionally require a backend.
+    fn effective_sign(wants: bool, explicit: bool, backend_available: bool) -> bool {
+        if explicit {
+            wants
+        } else {
+            wants && backend_available
+        }
+    }
+
     pub fn sign_decision(&self, account_id: &str, requested: Option<bool>) -> bool {
         match self.accounts.get(account_id) {
-            Some(account) => requested.unwrap_or(account.sign_default),
+            Some(account) => Self::effective_sign(
+                requested.unwrap_or(account.sign_default),
+                requested.is_some(),
+                Self::signing_backend_available(),
+            ),
             // Unknown to crypto config: only an explicit request enters the
             // signing path (which then fails closed with a clear message).
             None => requested == Some(true),
@@ -744,6 +774,13 @@ impl CryptoService {
                 "S/MIME signing is not enabled for account '{account_id}' \
                  (set MAIL_SMIME_<ID>_SIGN=true)"
             )));
+        }
+        // Platform capability downgrade: config-driven default signing
+        // silently downgrades to unsigned on platforms without a signing
+        // backend (Linux until phase 1.5) — sending must not break.
+        // EXPLICIT `smime_sign: true` requests still fail closed below.
+        if requested.is_none() && !Self::signing_backend_available() {
+            return Ok(None);
         }
 
         // Signer selection (cached; selection costs several subprocess calls).
@@ -1208,6 +1245,15 @@ dGVzdA=="
         assert!(!service.sign_decision("rzleitung", Some(false)));
         assert!(service.sign_decision("unknown", Some(true)));
         assert!(!service.sign_decision("unknown", None));
+
+        // Platform capability semantics: config-driven default signing
+        // downgrades to unsigned where no signing backend exists (Linux);
+        // explicit requests still enter the signing path (fail-closed
+        // there with a clear message).
+        assert!(CryptoService::effective_sign(true, false, true)); // default, backend
+        assert!(!CryptoService::effective_sign(true, false, false)); // default, no backend
+        assert!(CryptoService::effective_sign(true, true, false)); // explicit, no backend
+        assert!(!CryptoService::effective_sign(false, true, true)); // explicit off
     }
 
     #[test]

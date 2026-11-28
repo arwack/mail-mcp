@@ -555,6 +555,11 @@ optional `smime_sign` parameter:
 - Signing applies to `smtp_send_message`, `smtp_reply_message` and
   `smtp_forward_message` (EWS/Graph send paths and draft_send are not
   covered yet).
+- **Platform note:** the signing backend is macOS-only for now.
+  Config-driven default signing (`SIGN_DEFAULT`) downgrades to unsigned on
+  platforms without a backend (Linux — sending never breaks there; a
+  one-time warning is logged at startup). An explicit `smime_sign: true`
+  still fails closed with a clear message on those platforms.
 
 Platform backends (step 1): S/MIME uses `/usr/bin/security cms -D` (macOS;
 the private key never leaves the login keychain). PGP uses `gpg` with the
