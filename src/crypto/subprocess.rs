@@ -737,7 +737,13 @@ fn split_pem_labeled_blocks(pem: &[u8]) -> Vec<(String, Vec<u8>)> {
 
 /// Parse `openssl x509 -noout -subject -nameopt sep_multiline
 /// -fingerprint -sha1 -enddate -email` output into
-/// `(cn, emails, not_after, fingerprint)`.
+/// `(cn, emails, not_after, fingerprint)`. The CN is optional — real-world
+/// certificates exist with an email-only subject (live case: the
+/// rz-leitung 2025 cert) — an absent CN yields an empty string and the
+/// response block simply omits `signer_cn`. The fingerprint line
+/// matches with or without the hash-name prefix (LibreSSL
+/// "Fingerprint=", OpenSSL 3 "SHA1 Fingerprint=", OpenSSL 4.1
+/// "sha1 Fingerprint=").
 fn parse_cert_facts(output: &[u8]) -> Option<(String, Vec<String>, Option<String>, String)> {
     let text = String::from_utf8_lossy(output);
     let mut cn = None;
@@ -763,7 +769,7 @@ fn parse_cert_facts(output: &[u8]) -> Option<(String, Vec<String>, Option<String
             emails.push(line.to_ascii_lowercase());
         }
     }
-    Some((cn?, emails, not_after, fingerprint?))
+    Some((cn.unwrap_or_default(), emails, not_after, fingerprint?))
 }
 
 /// Parse the subject key ID from `openssl x509 -noout -ext
@@ -2196,6 +2202,21 @@ mod openssl_file_backend_tests {
             Some(SecretString::new(FIXTURE_PASS.to_owned().into())),
             None,
         )
+    }
+
+    #[test]
+    fn cert_facts_parse_email_only_subject() {
+        // Live case (rz-leitung 2025 cert): subject WITHOUT a CN, and
+        // OpenSSL 4.1 lower-cases the hash-name prefix
+        // ("sha1 Fingerprint=") where OpenSSL 3 prints "SHA1
+        // Fingerprint=" and LibreSSL prints no prefix at all.
+        let out = b"subject=\n    emailAddress=rz-leitung@unibw.de\nsha1 Fingerprint=FB:FF:73:A2:34:DC:40:AF:BD:FC:D3:D4:60:4E:D5:2B:86:69:F1:2A\nnotAfter=May  5 15:19:37 2027 GMT\nrz-leitung@unibw.de\n";
+        let (cn, emails, not_after, fingerprint) =
+            super::parse_cert_facts(out).expect("must parse");
+        assert_eq!(cn, "");
+        assert_eq!(emails, vec!["rz-leitung@unibw.de"]);
+        assert_eq!(not_after.as_deref(), Some("May  5 15:19:37 2027 GMT"));
+        assert_eq!(fingerprint, "FBFF73A234DC40AFBDFCD3D4604ED52B8669F12A");
     }
 
     #[tokio::test]
