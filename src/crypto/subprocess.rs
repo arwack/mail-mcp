@@ -765,7 +765,14 @@ fn parse_cert_facts(output: &[u8]) -> Option<(String, Vec<String>, Option<String
         if let Some(rest) = line.strip_prefix("notAfter=") {
             not_after = Some(rest.to_owned());
         }
-        if line.contains('@') && !line.contains("Fingerprint") && !line.contains(' ') {
+        // `-email` prints one address per line; subject attribute lines
+        // (e.g. "emailAddress=…" from `-nameopt sep_multiline`) carry an
+        // `=` and are not addresses.
+        if line.contains('@')
+            && !line.contains("Fingerprint")
+            && !line.contains(' ')
+            && !line.contains('=')
+        {
             emails.push(line.to_ascii_lowercase());
         }
     }
