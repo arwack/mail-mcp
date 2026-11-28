@@ -42,6 +42,7 @@ exactly like `main`.
 | **Outgoing signing LIVE (28.11.)** | ✅ full loop: signed send work→default (`smime_sign: true`, crypto block with signer/SKID/expiry), received transparent `verified: true`, sent-copy reads back — two more live bugs fixed on the way (lettre folds Content-Type headers + LF endings; OpenSSL ≥3 fingerprint prefix; `security cms -Z` needs the SUBJECT KEY ID, not the cert SHA-1) |
 | `text/calendar` invitations (28.11.) | ✅ structured `calendar` block (method/summary/dtstart/dtend/location/organizer/uid, folded lines, TZID kept); empty alternative parts no longer block content — live-verified on a previously invisible save-the-date mail |
 | **Cutover (28.11.)** | ✅ `MAIL_SMIME_<ID>_SIGN_DEFAULT=true` on all five accounts (old binaries ignore the keys silently — safe until each machine updates) |
+| Platform capability downgrade (28.11.) | ✅ default-signing downgrades to unsigned on platforms without a signer backend (Linux until 1.5) — sending never breaks; explicit `smime_sign: true` still fails closed; one-time startup warning |
 | Outgoing S/MIME encryption (phase 2b: enveloped-data, recipient certs, Lektion 1+2 tests) | ⬜ next |
 | Linux backend: enveloped decrypt via `openssl smime -decrypt` (PEM key files) | ⬜ deferred until Nova is ready (openssl verify paths are already cross-platform) |
 | Upstream design issue / PR | ⬜ only after macOS + Linux both work |
