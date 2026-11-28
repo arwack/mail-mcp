@@ -1144,7 +1144,16 @@ const SMTP_ENV_SUFFIXES: &[&str] = &[
 ];
 const OAUTH_ENV_SUFFIXES: &[&str] = &["PROVIDER", "CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"];
 const EWS_ENV_SUFFIXES: &[&str] = &["USER", "CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"];
-const SMIME_ENV_SUFFIXES: &[&str] = &["ENABLED", "SIGN", "SIGN_DEFAULT", "SIGNER_SKID"];
+const SMIME_ENV_SUFFIXES: &[&str] = &[
+    "ENABLED",
+    "SIGN",
+    "SIGN_DEFAULT",
+    "SIGNER_SKID",
+    "KEY",
+    "PASS",
+    "PASS_KEYCHAIN_SERVICE",
+    "PASS_KEYCHAIN_ACCOUNT",
+];
 const PGP_ENV_SUFFIXES: &[&str] = &[
     "ENABLED",
     "PASS",
@@ -1397,6 +1406,27 @@ mod tests {
 
     fn shown(error: &AppError) -> String {
         error.to_string()
+    }
+
+    /// The step-1.5 file-backend keys must survive the effective-settings
+    /// filter (`is_config_key`): an unknown `MAIL_SMIME_*` suffix is
+    /// silently dropped from the env before `CryptoConfig::load` ever
+    /// sees it — the live path on Nova caught exactly that (unit tests
+    /// built their `Settings` maps directly and stayed green).
+    #[test]
+    fn smime_file_backend_keys_pass_the_env_filter() {
+        for key in [
+            "MAIL_SMIME_WORK_KEY",
+            "MAIL_SMIME_WORK_PASS",
+            "MAIL_SMIME_WORK_PASS_KEYCHAIN_SERVICE",
+            "MAIL_SMIME_WORK_PASS_KEYCHAIN_ACCOUNT",
+            "MAIL_SMIME_RZLEITUNG_SIGN_DEFAULT",
+        ] {
+            assert!(is_config_key(key), "{key} must be a recognized config key");
+        }
+        // Unknown suffixes stay filtered (secrets in variable names are
+        // not recognized or printed).
+        assert!(!is_config_key("MAIL_SMIME_WORK_SUPER_SECRET_VALUE"));
     }
 
     /// Retry an operation that must succeed once this process' advisory lock
