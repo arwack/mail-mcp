@@ -1894,6 +1894,16 @@ mod tests {
         assert!(!matches_account(secret_key, "work"));
         assert!(is_account_env_key("MAIL_IMAP_WORK_PASS"));
         assert!(is_account_env_key("MAIL_IMAP_WORK_HOST"));
+        // S/MIME signing keys are recognized account settings (they must
+        // survive the env filter — a dropped pin would fail silently).
+        assert!(is_account_env_key("MAIL_SMIME_WORK_SIGN"));
+        assert!(is_account_env_key("MAIL_SMIME_WORK_SIGN_DEFAULT"));
+        assert!(is_account_env_key("MAIL_SMIME_WORK_SIGNER_SKID"));
+        // The historical `..._SIGN_ENABLED` spelling is still a VALID env
+        // key shape at the filter level (suffix ENABLED, segment
+        // WORK_SIGN) — it just never activates anything in the crypto
+        // config (no ENABLED bool on a `work_sign` segment). Harmless.
+        assert!(is_account_env_key("MAIL_SMIME_WORK_SIGN_ENABLED"));
         let doc = "[accounts.work.imap]\nhost = \"imap.example.com\"\n"
             .parse::<DocumentMut>()
             .unwrap();

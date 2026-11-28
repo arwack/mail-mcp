@@ -311,18 +311,44 @@ struct MessageParts {
 /// Split a built RFC822 message into its transport headers and the MIME
 /// entity that S/MIME signing covers (Content-Type / Content-Transfer-
 /// Encoding + body — exactly the `send_signed.py` reference structure).
+/// lettre serializes with LF line endings; hand-built or roundtripped
+/// messages may carry CRLF — both are accepted, body bytes are preserved
+/// verbatim (opaque signing embeds them as-is, so verification is always
+/// self-consistent).
 fn split_message_entity(rfc822: &[u8]) -> Option<MessageParts> {
     let text = String::from_utf8_lossy(rfc822);
-    let (header_block, body) = text.split_once("\r\n\r\n")?;
-    let mut transport = Vec::new();
-    let mut entity_headers = Vec::new();
-    for line in header_block.split("\r\n") {
-        // Folded (continued) headers belong to their parent line; lettre
-        // messages in practice have single-line headers.
-        let (name, value) = line.split_once(':')?;
+    let (header_block, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))?;
+    let mut transport: Vec<(String, String)> = Vec::new();
+    let mut entity_headers: Vec<(String, String)> = Vec::new();
+    let mut last_was_entity = false;
+    for line in header_block.split("\r\n").flat_map(|l| l.split('\n')) {
+        if line.is_empty() {
+            continue;
+        }
+        // Folded (continued) headers: lettre wraps long Content-Type
+        // values (e.g. boundaries) onto continuation lines starting with
+        // whitespace — append them to the previous header's value.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let target = if last_was_entity {
+                entity_headers.last_mut()
+            } else {
+                transport.last_mut()
+            };
+            if let Some((_, value)) = target {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
         let lower = name.to_ascii_lowercase();
         let entry = (name.to_owned(), value.trim().to_owned());
-        if lower == "content-type" || lower == "content-transfer-encoding" {
+        last_was_entity = lower == "content-type" || lower == "content-transfer-encoding";
+        if last_was_entity {
             entity_headers.push(entry);
         } else {
             transport.push(entry);
@@ -1163,6 +1189,9 @@ dGVzdA=="
         assert!(account.sign_enabled);
         assert!(account.sign_default);
         assert_eq!(account.signer_skid.as_deref(), Some("ABC123"));
+        // No phantom segments from the scanner (the historical
+        // `..._SIGN_ENABLED` collision class): exactly one account.
+        assert_eq!(config.accounts.len(), 1);
 
         // Sign config without read config still activates the service.
         let config =
@@ -1242,5 +1271,48 @@ hello\r\n\
                 .unwrap(),
             der
         );
+    }
+
+    #[test]
+    fn split_works_on_lettre_built_messages() {
+        // Regression: lettre serializes with LF, not CRLF — the signing
+        // path must split real built messages (a hand-built CRLF fixture
+        // was a false friend and missed this; found in the live send test).
+        let composition = crate::smtp::EmailComposition {
+            from: "a@example.com".to_owned(),
+            to: vec!["b@example.com".to_owned()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "split regression".to_owned(),
+            body_text: Some("body line".to_owned()),
+            body_html: None,
+            reply_to: None,
+            in_reply_to: None,
+            references: None,
+            attachments: vec![],
+        };
+        let built = crate::smtp::build_sent_message(&composition).expect("build");
+        let parts =
+            super::split_message_entity(&built.rfc822).expect("split must work on lettre output");
+        assert!(
+            parts
+                .transport
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("from"))
+        );
+        assert!(
+            parts
+                .entity_headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        );
+        assert!(parts.body.windows(9).any(|w| w == b"body line"));
+
+        // The wrap must carry the transport headers and a decodable base64
+        // body for the signed DER.
+        let wrapped = super::wrap_signed_message(&parts.transport, b"test-der-bytes");
+        let text = String::from_utf8_lossy(&wrapped);
+        assert!(text.contains("From: a@example.com"));
+        assert!(text.contains("smime-type=signed-data"));
     }
 }

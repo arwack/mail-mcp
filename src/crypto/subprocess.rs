@@ -1228,6 +1228,25 @@ mod signer_roundtrip {
             .expect("signing must succeed");
         assert!(!der.is_empty());
 
+        // The pin path must resolve to the SAME identity: SKID override is
+        // matched against the candidates, auto_selected flips to false.
+        let pinned = backend
+            .smime_select_signer("arno.wacker@unibw.de", Some(&identity.key_id), TIMEOUT)
+            .await
+            .expect("pinned selection must succeed");
+        assert_eq!(pinned.key_id, identity.key_id);
+        assert!(!pinned.auto_selected);
+
+        // A wrong pin fails closed with a clear message.
+        let bad = backend
+            .smime_select_signer(
+                "arno.wacker@unibw.de",
+                Some("0000000000000000000000000000000000000000"),
+                TIMEOUT,
+            )
+            .await;
+        assert!(bad.is_err());
+
         // Opaque signed-data: security cms -D extracts the exact entity back.
         let input = super::write_temp_file(&der).await.unwrap();
         let out = std::process::Command::new(super::SECURITY_BIN)
