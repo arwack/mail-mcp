@@ -68,7 +68,7 @@ pub struct AccountCryptoConfig {
     pub smime_enabled: bool,
     /// PGP read path enabled (`MAIL_PGP_<ID>_ENABLED=true`)
     pub pgp_enabled: bool,
-    /// S/MIME signing capability (`MAIL_SMIME_<ID>_SIGN_ENABLED=true`)
+    /// S/MIME signing capability (`MAIL_SMIME_<ID>_SIGN=true`)
     pub sign_enabled: bool,
     /// Sign outgoing mail by default (`MAIL_SMIME_<ID>_SIGN_DEFAULT`)
     pub sign_default: bool,
@@ -705,7 +705,7 @@ impl CryptoService {
                 // fail closed — never silently send unsigned.
                 return Err(AppError::invalid(format!(
                     "S/MIME signing is not configured for account '{account_id}' \
-                     (set MAIL_SMIME_<ID>_SIGN_ENABLED=true)"
+                     (set MAIL_SMIME_<ID>_SIGN=true)"
                 )));
             }
             return Ok(None);
@@ -716,7 +716,7 @@ impl CryptoService {
         if !account.sign_enabled {
             return Err(AppError::invalid(format!(
                 "S/MIME signing is not enabled for account '{account_id}' \
-                 (set MAIL_SMIME_<ID>_SIGN_ENABLED=true)"
+                 (set MAIL_SMIME_<ID>_SIGN=true)"
             )));
         }
 
