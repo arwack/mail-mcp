@@ -184,6 +184,22 @@ pub async fn send_email(
     Ok(SentMessage { message_id, rfc822 })
 }
 
+/// Build a composition exactly as `send_email` would (Bcc header stripped,
+/// Message-ID assigned) WITHOUT sending. The S/MIME signing path needs the
+/// exact outgoing bytes before wrapping them in the CMS structure.
+pub fn build_sent_message(composition: &EmailComposition) -> AppResult<SentMessage> {
+    let message = build_message(composition, false)?;
+    let message_id = message
+        .headers()
+        .get_raw("Message-ID")
+        .unwrap_or_default()
+        .to_owned();
+    Ok(SentMessage {
+        message_id,
+        rfc822: message.formatted(),
+    })
+}
+
 /// Serialize a composition as a draft: same MIME layout as a sent message,
 /// but the `Bcc` header is kept so the draft still carries its blind
 /// recipients when it is sent later.

@@ -674,6 +674,12 @@ pub struct SmtpSendMessageInput {
     /// File attachments (optional, base64-encoded)
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    /// Sign the message with S/MIME (opaque, SHA-256). `null` follows the
+    /// account default (`MAIL_SMIME_<ID>_SIGN_DEFAULT`); `true` requires
+    /// signing (fails closed when impossible); `false` disables it for
+    /// this message even if the account signs by default.
+    #[serde(default)]
+    pub smime_sign: Option<bool>,
 }
 
 /// Input: reply to an existing message via SMTP
@@ -704,6 +710,11 @@ pub struct SmtpReplyMessageInput {
     /// Additional file attachments (optional, base64-encoded)
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    /// Sign the reply with S/MIME (opaque, SHA-256). `null` follows the
+    /// account default; `true` requires signing (fails closed when
+    /// impossible); `false` disables it for this message.
+    #[serde(default)]
+    pub smime_sign: Option<bool>,
 }
 
 /// Input: forward an existing message via SMTP
@@ -730,6 +741,11 @@ pub struct SmtpForwardMessageInput {
     /// Separate field from `body_text`: pass the HTML itself, never wrapped
     /// in pseudo-tags like `<body_html>`; the server rejects them.
     pub body_html: Option<String>,
+    /// Sign the forwarded message with S/MIME (opaque, SHA-256). `null`
+    /// follows the account default; `true` requires signing (fails closed
+    /// when impossible); `false` disables it for this message.
+    #[serde(default)]
+    pub smime_sign: Option<bool>,
 }
 
 /// Input: verify SMTP account connectivity

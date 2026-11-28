@@ -2250,6 +2250,73 @@ impl MailImapServer {
         }))
     }
 
+    /// Send an email via SMTP, applying transparent S/MIME signing when the
+    /// agent or the account default requests it. The unsigned flow is
+    /// exactly the classic `smtp::send_email` path (byte-identical);
+    /// signing builds the message first, signs the MIME entity (opaque,
+    /// SHA-256), wraps it in the pkcs7-mime structure and raw-sends the
+    /// result. Fail-closed: a requested-but-impossible signature aborts
+    /// the send — the message is never silently sent unsigned.
+    async fn send_email_with_signing(
+        &self,
+        account_id: &str,
+        composition: &smtp::EmailComposition,
+        sign_requested: Option<bool>,
+    ) -> AppResult<(smtp::SentMessage, Option<crate::crypto::SendCryptoBlock>)> {
+        let smtp_config = self.config.get_smtp_account(account_id)?;
+        let wants_sign = self
+            .crypto
+            .as_ref()
+            .is_some_and(|service| service.sign_decision(account_id, sign_requested));
+        if !wants_sign {
+            let sent = smtp::send_email(
+                smtp_config,
+                self.token_manager.as_deref(),
+                self.config.smtp_connect_timeout_ms,
+                self.config.smtp_send_timeout_ms,
+                composition,
+            )
+            .await?;
+            return Ok((sent, None));
+        }
+
+        let service = self.crypto.as_ref().expect("wants_sign checked above");
+        let built = smtp::build_sent_message(composition)?;
+        let (rfc822, block) = service
+            .sign_outgoing(account_id, sign_requested, &built.rfc822, &composition.from)
+            .await?
+            .ok_or_else(|| {
+                AppError::invalid(
+                    "S/MIME signing was requested but produced no signature (fail-closed)",
+                )
+            })?;
+
+        let recipients: Vec<String> = composition
+            .to
+            .iter()
+            .chain(&composition.cc)
+            .chain(&composition.bcc)
+            .cloned()
+            .collect();
+        smtp::send_raw_email(
+            smtp_config,
+            self.token_manager.as_deref(),
+            self.config.smtp_connect_timeout_ms,
+            self.config.smtp_send_timeout_ms,
+            &composition.from,
+            &recipients,
+            &rfc822,
+        )
+        .await?;
+        Ok((
+            smtp::SentMessage {
+                message_id: built.message_id,
+                rfc822,
+            },
+            Some(block),
+        ))
+    }
+
     /// Resolve the transparent crypto read path for one message.
     ///
     /// Returns the `crypto` metadata block when an encrypted/signed structure
@@ -3781,14 +3848,9 @@ impl MailImapServer {
             attachments,
         };
 
-        let sent = smtp::send_email(
-            smtp_config,
-            self.token_manager.as_deref(),
-            self.config.smtp_connect_timeout_ms,
-            self.config.smtp_send_timeout_ms,
-            &composition,
-        )
-        .await?;
+        let (sent, crypto_block) = self
+            .send_email_with_signing(&input.account_id, &composition, input.smime_sign)
+            .await?;
 
         // Optionally save to Sent folder via IMAP
         let saved_to_sent = if self.config.should_save_sent(&input.account_id) {
@@ -3811,13 +3873,16 @@ impl MailImapServer {
 
         let recipient_count = input.to.len() + input.cc.len() + input.bcc.len();
         let summary = format!("Email sent to {recipient_count} recipient(s)");
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "status": "ok",
             "account_id": input.account_id,
             "message_id": sent.message_id,
             "recipients_count": recipient_count,
             "saved_to_sent": saved_to_sent,
         });
+        if let Some(block) = crypto_block {
+            data["crypto"] = serde_json::to_value(block).unwrap_or_default();
+        }
         Ok((summary, data))
     }
 
@@ -3933,14 +3998,9 @@ impl MailImapServer {
             attachments,
         };
 
-        let sent = smtp::send_email(
-            smtp_config,
-            self.token_manager.as_deref(),
-            self.config.smtp_connect_timeout_ms,
-            self.config.smtp_send_timeout_ms,
-            &composition,
-        )
-        .await?;
+        let (sent, crypto_block) = self
+            .send_email_with_signing(&input.account_id, &composition, input.smime_sign)
+            .await?;
 
         let saved_to_sent = if self.config.should_save_sent(&input.account_id) {
             match self
@@ -3961,13 +4021,16 @@ impl MailImapServer {
         };
 
         let summary = format!("Reply sent to {}", to.first().unwrap_or(&String::new()));
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "status": "ok",
             "account_id": input.account_id,
             "message_id": sent.message_id,
             "in_reply_to": input.message_id,
             "saved_to_sent": saved_to_sent,
         });
+        if let Some(block) = crypto_block {
+            data["crypto"] = serde_json::to_value(block).unwrap_or_default();
+        }
         Ok((summary, data))
     }
 
@@ -4049,14 +4112,9 @@ impl MailImapServer {
             attachments: vec![],
         };
 
-        let sent = smtp::send_email(
-            smtp_config,
-            self.token_manager.as_deref(),
-            self.config.smtp_connect_timeout_ms,
-            self.config.smtp_send_timeout_ms,
-            &composition,
-        )
-        .await?;
+        let (sent, crypto_block) = self
+            .send_email_with_signing(&input.account_id, &composition, input.smime_sign)
+            .await?;
 
         let saved_to_sent = if self.config.should_save_sent(&input.account_id) {
             match self
@@ -4077,13 +4135,16 @@ impl MailImapServer {
         };
 
         let summary = format!("Forwarded to {} recipient(s)", input.to.len());
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "status": "ok",
             "account_id": input.account_id,
             "message_id": sent.message_id,
             "forwarded_from": input.message_id,
             "saved_to_sent": saved_to_sent,
         });
+        if let Some(block) = crypto_block {
+            data["crypto"] = serde_json::to_value(block).unwrap_or_default();
+        }
         Ok((summary, data))
     }
 

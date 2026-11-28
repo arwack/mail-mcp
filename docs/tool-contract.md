@@ -472,6 +472,9 @@ Optional S/MIME + PGP read path (per account; all default off — see
 [the section below](#smime-and-pgp-read-path-optional)):
 
 - `MAIL_SMIME_<ACCOUNT>_ENABLED` (default `false`): transparent decryption of incoming S/MIME in `imap_get_message`/`imap_get_attachment`
+- `MAIL_SMIME_<ACCOUNT>_SIGN` (default `false`): S/MIME signing capability for the SMTP send tools (`smtp_send_message`/`smtp_reply_message`/`smtp_forward_message` gain the optional `smime_sign` parameter)
+- `MAIL_SMIME_<ACCOUNT>_SIGN_DEFAULT` (default `false`): sign outgoing mail automatically when the agent does not pass `smime_sign`
+- `MAIL_SMIME_<ACCOUNT>_SIGNER_SKID` (optional): pin the signer certificate by subject key ID (`security find-certificate -Z` value); unset = auto-selection (certificate matching the From address with a private key, not expired, latest expiration wins). **Fail-closed:** a requested-but-impossible signature aborts the send — never a silent unsigned fallback.
 - `MAIL_PGP_<ACCOUNT>_ENABLED` (default `false`): same for PGP/MIME and inline PGP, via `gpg`
 - `MAIL_PGP_<ACCOUNT>_PASS` (optional): PGP key passphrase from the environment
 - `MAIL_PGP_<ACCOUNT>_PASS_KEYCHAIN_SERVICE` (optional, macOS): keychain item holding the passphrase (lookup via `security find-generic-password -w -s <service>`); `MAIL_PGP_<ACCOUNT>_PASS` wins when both are set
@@ -523,6 +526,35 @@ With an account opted in:
   are a future step). `verified: null` means present but not determinable
   (unknown PGP signer key, or an operational verification error, reported
   via `failure_reason`).
+
+### Outgoing S/MIME signing (optional, phase 2a)
+
+With `MAIL_SMIME_<ACCOUNT>_SIGN=true`, the SMTP send tools accept an
+optional `smime_sign` parameter:
+
+- `smime_sign: null` follows the account default
+  (`MAIL_SMIME_<ACCOUNT>_SIGN_DEFAULT`); `true` requires signing;
+  `false` disables it for this message even when the account signs by
+  default.
+- The message is signed opaquely (SHA-256, content embedded, signing time
+  + SMIMECapabilities attributes — Apple-Mail compatible, the same
+  structure battle-tested by the reference script). The response carries
+  a `crypto` block: `{scheme, signed, signer_cn, signer_email,
+  signer_key_id, digest, opaque, auto_selected, expires_at?}`.
+- **Signer selection** (Apple-Mail semantics): the certificate must match
+  the From address and have a private key. `MAIL_SMIME_<ACCOUNT>_
+  SIGNER_SKID` pins a specific certificate (the subject key ID as shown
+  by `security find-certificate -Z`); when unset, the backend
+  auto-selects among the matching identities preferring not-expired with
+  the latest expiration. A pinned-but-unknown SKID, a missing identity or
+  an all-expired set aborts the send with an actionable message.
+- **Fail-closed:** signing never degrades to plaintext. Signing failures
+  (identity, keychain, helper) return a tool error before anything is
+  sent. The unsigned flow stays byte-identical to a build without the
+  feature.
+- Signing applies to `smtp_send_message`, `smtp_reply_message` and
+  `smtp_forward_message` (EWS/Graph send paths and draft_send are not
+  covered yet).
 
 Platform backends (step 1): S/MIME uses `/usr/bin/security cms -D` (macOS;
 the private key never leaves the login keychain). PGP uses `gpg` with the

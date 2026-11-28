@@ -1144,7 +1144,7 @@ const SMTP_ENV_SUFFIXES: &[&str] = &[
 ];
 const OAUTH_ENV_SUFFIXES: &[&str] = &["PROVIDER", "CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"];
 const EWS_ENV_SUFFIXES: &[&str] = &["USER", "CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"];
-const SMIME_ENV_SUFFIXES: &[&str] = &["ENABLED"];
+const SMIME_ENV_SUFFIXES: &[&str] = &["ENABLED", "SIGN", "SIGN_DEFAULT", "SIGNER_SKID"];
 const PGP_ENV_SUFFIXES: &[&str] = &[
     "ENABLED",
     "PASS",

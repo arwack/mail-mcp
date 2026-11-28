@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::backend::{
     CryptoErrorKind, CryptoStepError, DecryptBackend, DecryptOutcome, SignatureInfo,
-    SignatureStatus,
+    SignatureStatus, SignerIdentity,
 };
 
 /// Absolute path of the macOS `security` tool (fixed location so a minimal
@@ -80,6 +80,151 @@ fn openssl_bin() -> PathBuf {
     } else {
         PathBuf::from("openssl")
     }
+}
+
+/// Parse `security find-identity -v` output: lines like
+/// `  1) 6222492185D7143D71EABEB7B69F18CC0EF18FF4 "Arno Wacker"`.
+fn parse_identity_listing(output: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(output);
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.split_once(") ")?.1;
+            let (hash, name) = rest.split_once(' ')?;
+            let name = name.trim().trim_matches('"').to_owned();
+            Some((hash.to_owned(), name))
+        })
+        .collect()
+}
+
+/// One certificate from `security find-certificate -a -Z -e <email>`: the
+/// SHA-1 hash of the cert, its label, and its subject key ID (SKID).
+#[derive(Debug, Clone)]
+struct KeychainCert {
+    sha1: String,
+    skid: String,
+}
+
+/// Parse `security find-certificate -a -Z -e <email>` blocks: each entry
+/// has a `SHA-1 hash:` line, a `"labl"<blob>="..."` line and a
+/// `"skid"<blob>=0x...` line.
+fn parse_keychain_certificate_listing(output: &[u8]) -> Vec<KeychainCert> {
+    let text = String::from_utf8_lossy(output);
+    let mut certs = Vec::new();
+    let mut current_hash: Option<String> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("SHA-1 hash:") {
+            if let Some(hash) = current_hash.take() {
+                // Previous block had no skid (e.g. without -Z) — skip it.
+                let _ = hash;
+            }
+            current_hash = Some(rest.trim().to_ascii_uppercase());
+        }
+        if let Some(idx) = line.find("\"skid\"<blob>=0x") {
+            let raw = &line[idx + "\"skid\"<blob>=0x".len()..];
+            let hex: String = raw.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            if let Some(hash) = current_hash.clone() {
+                certs.push(KeychainCert {
+                    sha1: hash,
+                    skid: hex.to_ascii_uppercase(),
+                });
+            }
+        }
+    }
+    certs
+}
+
+/// Certificate info parsed from `openssl x509 -noout -fingerprint -sha1
+/// -enddate -email` output.
+#[derive(Debug, Clone)]
+struct CertInfo {
+    /// SHA-1 fingerprint, upper-case hex without colons (matches the
+    /// `find-identity` hash)
+    fingerprint: String,
+    /// `notAfter=...` as printed
+    not_after: Option<String>,
+    /// Email addresses in subject + subjectAltName (lower-cased)
+    emails: Vec<String>,
+}
+
+fn parse_cert_info(output: &[u8]) -> Option<CertInfo> {
+    let text = String::from_utf8_lossy(output);
+    let mut fingerprint = None;
+    let mut not_after = None;
+    let mut emails = Vec::new();
+    for line in text.lines() {
+        // OpenSSL >=3 prefixes the hash name ("SHA1 Fingerprint=..."),
+        // older LibreSSL prints "Fingerprint=..." — match both.
+        if let Some(idx) = line.find("Fingerprint=") {
+            fingerprint = Some(
+                line[idx + "Fingerprint=".len()..]
+                    .replace(':', "")
+                    .to_ascii_uppercase(),
+            );
+        }
+        if let Some(rest) = line.trim().strip_prefix("notAfter=") {
+            not_after = Some(rest.to_owned());
+        }
+        if line.contains('@') && !line.contains("Fingerprint") {
+            // `-email` prints one address per line; keep raw tokens that
+            // look like addresses.
+            let token = line.trim();
+            if token.contains('@') && !token.contains(' ') {
+                emails.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    Some(CertInfo {
+        fingerprint: fingerprint?,
+        not_after,
+        emails,
+    })
+}
+
+/// Parse an openssl `notAfter` value ("Nov  5 07:00:00 2027 GMT") to a
+/// comparable timestamp (epoch seconds). Returns `None` when unparseable
+/// (treated as unknown, ranked below any dated candidate).
+fn parse_not_after(value: &str) -> Option<i64> {
+    let value = value.trim().trim_end_matches(" GMT").trim();
+    // Handle both zero-padded ("Nov 05") and space-padded ("Nov  5") days.
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    for format in ["%b %e %H:%M:%S %Y", "%b %d %H:%M:%S %Y"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&normalized, format) {
+            return Some(naive.and_utc().timestamp());
+        }
+    }
+    None
+}
+
+/// Pick the best signing candidate: not expired (latest expiration first);
+/// among equally valid ones the latest `notAfter` wins. Expired candidates
+/// only surface when nothing else exists (reported as an error by the
+/// caller — never silently used).
+fn rank_signer_candidates(
+    candidates: &[(String, String, Option<String>)], // (key_id, cn, not_after)
+    now_epoch: i64,
+) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, not_after))| {
+            not_after
+                .as_deref()
+                .and_then(parse_not_after)
+                .is_none_or(|ts| ts > now_epoch)
+        })
+        .max_by_key(|(_, (_, _, not_after))| {
+            not_after.as_deref().and_then(parse_not_after).unwrap_or(0)
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, (_, _, not_after))| {
+                    not_after.as_deref().and_then(parse_not_after).unwrap_or(0)
+                })
+        })
+        .map(|(idx, _)| idx)
 }
 
 /// Classify an `openssl smime -verify` failure from its stderr. Digest or
@@ -229,6 +374,24 @@ impl DecryptBackend for SecurityCmsBackend {
         Box::pin(async move { verify_clear_signed_openssl(raw_mime, timeout).await })
     }
 
+    fn smime_select_signer<'a>(
+        &'a self,
+        from_email: &'a str,
+        skid_override: Option<&'a str>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<SignerIdentity, CryptoStepError>> {
+        Box::pin(async move { select_signer_keychain(from_email, skid_override, timeout).await })
+    }
+
+    fn smime_sign<'a>(
+        &'a self,
+        entity: &'a [u8],
+        signer: &'a SignerIdentity,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<Vec<u8>, CryptoStepError>> {
+        Box::pin(async move { sign_opaque_cms(entity, signer, timeout).await })
+    }
+
     fn pgp_decrypt<'a>(
         &'a self,
         _ciphertext: &'a [u8],
@@ -344,6 +507,34 @@ impl DecryptBackend for GpgBackend {
         _raw_mime: &'a [u8],
         _timeout: Duration,
     ) -> BoxFuture<'a, Result<SignatureInfo, CryptoStepError>> {
+        Box::pin(async move {
+            Err(CryptoStepError::new(
+                CryptoErrorKind::Unsupported,
+                "gpg backend does not handle S/MIME",
+            ))
+        })
+    }
+
+    fn smime_select_signer<'a>(
+        &'a self,
+        _from_email: &'a str,
+        _skid_override: Option<&'a str>,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<SignerIdentity, CryptoStepError>> {
+        Box::pin(async move {
+            Err(CryptoStepError::new(
+                CryptoErrorKind::Unsupported,
+                "gpg backend does not handle S/MIME",
+            ))
+        })
+    }
+
+    fn smime_sign<'a>(
+        &'a self,
+        _entity: &'a [u8],
+        _signer: &'a SignerIdentity,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<Vec<u8>, CryptoStepError>> {
         Box::pin(async move {
             Err(CryptoStepError::new(
                 CryptoErrorKind::Unsupported,
@@ -649,6 +840,409 @@ mod signature_tests {
     }
 }
 
+/// Resolve the signing identity from the macOS keychain:
+/// 1. `security find-identity -v` — certificates WITH a private key.
+/// 2. `security find-certificate -a -p -e <from>` — all PEMs matching the
+///    From address; fingerprint/enddate/emails via `openssl x509`.
+/// 3. Intersection; among matches the not-expired one with the latest
+///    expiration wins. Fail-closed: no usable identity is an error.
+#[cfg(target_os = "macos")]
+async fn select_signer_keychain(
+    from_email: &str,
+    skid_override: Option<&str>,
+    timeout: Duration,
+) -> Result<SignerIdentity, CryptoStepError> {
+    let identity_args = vec!["find-identity".to_owned(), "-v".to_owned()];
+    let identities_out =
+        run_helper(Path::new(SECURITY_BIN), &identity_args, None, &[], timeout).await?;
+    if !identities_out.status.success() {
+        return Err(CryptoStepError::new(
+            CryptoErrorKind::ProcessFailed,
+            "keychain identity lookup failed (security find-identity)",
+        ));
+    }
+    let identities = parse_identity_listing(&identities_out.stdout);
+    if identities.is_empty() {
+        return Err(CryptoStepError::new(
+            CryptoErrorKind::NotFound,
+            "no signing identities with a private key in the keychain",
+        ));
+    }
+
+    // All certificates for the From address, with their subject key IDs.
+    let listing_args = vec![
+        "find-certificate".to_owned(),
+        "-a".to_owned(),
+        "-Z".to_owned(),
+        "-e".to_owned(),
+        from_email.to_owned(),
+    ];
+    let listing_out =
+        run_helper(Path::new(SECURITY_BIN), &listing_args, None, &[], timeout).await?;
+    if !listing_out.status.success() || listing_out.stdout.is_empty() {
+        return Err(CryptoStepError::new(
+            CryptoErrorKind::NotFound,
+            format!(
+                "no certificate found for '{from_email}' in the keychain \
+                 (set MAIL_SMIME_<ID>_SIGNER_SKID to pin one explicitly)"
+            ),
+        ));
+    }
+    let listings = parse_keychain_certificate_listing(&listing_out.stdout);
+
+    // Candidates: certificates that ARE identities (private key present).
+    let from_lower = from_email.to_ascii_lowercase();
+    let mut candidates: Vec<(String, String, Option<String>)> = Vec::new(); // (skid, cn, not_after)
+    for listing in &listings {
+        let Some((_, cn)) = identities
+            .iter()
+            .find(|(hash, _)| hash.eq_ignore_ascii_case(&listing.sha1))
+        else {
+            continue; // certificate without a usable private key
+        };
+        if let Some(skid) = skid_override
+            && !listing.skid.eq_ignore_ascii_case(skid.trim())
+        {
+            continue; // pin set: only the pinned certificate qualifies
+        }
+        candidates.push((listing.skid.clone(), cn.clone(), None));
+    }
+
+    if candidates.is_empty() {
+        if skid_override.is_some() {
+            return Err(CryptoStepError::new(
+                CryptoErrorKind::NotFound,
+                format!(
+                    "pinned signer certificate '{}' not found among the identities \
+                     matching '{from_email}'",
+                    skid_override.unwrap_or_default()
+                ),
+            ));
+        }
+        return Err(CryptoStepError::new(
+            CryptoErrorKind::NotFound,
+            format!(
+                "no certificate WITH a private key matches the From address '{from_email}' \
+                 ({} certificate(s) found without a usable identity)",
+                listings.len()
+            ),
+        ));
+    }
+
+    // Expiration dates for ranking (and the expired-only error): dump the
+    // matching PEMs and read notAfter per certificate.
+    let pem_args = vec![
+        "find-certificate".to_owned(),
+        "-a".to_owned(),
+        "-p".to_owned(),
+        "-e".to_owned(),
+        from_email.to_owned(),
+    ];
+    let pem_out = run_helper(Path::new(SECURITY_BIN), &pem_args, None, &[], timeout).await?;
+    let mut expiry_by_fingerprint: Vec<(String, String)> = Vec::new();
+    for pem in split_pem_blocks(&pem_out.stdout) {
+        let info_args = vec![
+            "x509".to_owned(),
+            "-noout".to_owned(),
+            "-fingerprint".to_owned(),
+            "-sha1".to_owned(),
+            "-enddate".to_owned(),
+            "-email".to_owned(),
+        ];
+        let info_out = run_helper(&openssl_bin(), &info_args, Some(pem), &[], timeout).await?;
+        if !info_out.status.success() {
+            continue;
+        }
+        let Some(info) = parse_cert_info(&info_out.stdout) else {
+            continue;
+        };
+        if let Some(not_after) = info.not_after {
+            expiry_by_fingerprint.push((info.fingerprint, not_after));
+        }
+        // The cert hash links the expiry to the keychain listing entry.
+        let _ = &info.emails;
+    }
+    let _ = from_lower;
+
+    // Attach expirations via the listing SHA-1 (== openssl fingerprint).
+    for candidate in candidates.iter_mut() {
+        // Find the listing this candidate came from (same skid).
+        if let Some(listing) = listings
+            .iter()
+            .find(|l| l.skid.eq_ignore_ascii_case(&candidate.0))
+            && let Some((_, not_after)) = expiry_by_fingerprint
+                .iter()
+                .find(|(fp, _)| fp.eq_ignore_ascii_case(&listing.sha1))
+        {
+            candidate.2 = Some(not_after.clone());
+        }
+    }
+
+    let now_epoch = chrono::Utc::now().timestamp();
+    let idx = rank_signer_candidates(&candidates, now_epoch)
+        .ok_or_else(|| CryptoStepError::new(CryptoErrorKind::NotFound, "no signer candidates"))?;
+
+    // Fail-closed when only expired certificates exist.
+    if let Some(raw) = candidates[idx].2.as_deref()
+        && let Some(ts) = parse_not_after(raw)
+        && ts <= now_epoch
+    {
+        return Err(CryptoStepError::new(
+            CryptoErrorKind::NotFound,
+            format!(
+                "only expired certificates found for '{from_email}' \
+                 (latest expires {raw}) — renew the certificate or pin \
+                 MAIL_SMIME_<ID>_SIGNER_SKID"
+            ),
+        ));
+    }
+
+    let (skid, cn, not_after) = candidates[idx].clone();
+    let expires_at = not_after
+        .as_deref()
+        .and_then(parse_not_after)
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+        .map(|dt| dt.to_rfc3339());
+    Ok(SignerIdentity {
+        key_id: skid,
+        cn,
+        email: from_lower,
+        expires_at,
+        auto_selected: skid_override.is_none(),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn select_signer_keychain(
+    from_email: &str,
+    skid_override: Option<&str>,
+    timeout: Duration,
+) -> Result<SignerIdentity, CryptoStepError> {
+    let _ = (from_email, skid_override, timeout);
+    Err(CryptoStepError::new(
+        CryptoErrorKind::Unsupported,
+        "S/MIME signing requires macOS (keychain identities); no backend for this platform yet",
+    ))
+}
+
+/// Split concatenated PEM certificates into individual blocks.
+fn split_pem_blocks(pem: &[u8]) -> Vec<Vec<u8>> {
+    let text = String::from_utf8_lossy(pem);
+    let mut blocks = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line.contains("BEGIN CERTIFICATE") {
+            current.clear();
+        }
+        current.push_str(line);
+        current.push('\n');
+        if line.contains("END CERTIFICATE") {
+            blocks.push(current.as_bytes().to_vec());
+        }
+    }
+    blocks
+}
+
+/// Sign a MIME entity opaquely via `security cms -S -Z <key> -G -P -H SHA256`
+/// (the battle-tested send_signed.py invocation: SHA-256 digest, signing
+/// time and SMIMECapabilities attributes, content embedded — Apple-Mail
+/// compatible).
+#[cfg(target_os = "macos")]
+async fn sign_opaque_cms(
+    entity: &[u8],
+    signer: &SignerIdentity,
+    timeout: Duration,
+) -> Result<Vec<u8>, CryptoStepError> {
+    let input = write_temp_file(entity).await?;
+    let output = tempfile::Builder::new()
+        .prefix("mail-mcp-signed-")
+        .rand_bytes(6)
+        .tempfile()
+        .map_err(|e| {
+            CryptoStepError::new(CryptoErrorKind::ProcessFailed, format!("temp file: {e}"))
+        })?;
+    let args = vec![
+        "cms".to_owned(),
+        "-S".to_owned(),
+        "-Z".to_owned(),
+        signer.key_id.clone(),
+        "-G".to_owned(),
+        "-P".to_owned(),
+        "-H".to_owned(),
+        "SHA256".to_owned(),
+        "-i".to_owned(),
+        input.path().display().to_string(),
+        "-o".to_owned(),
+        output.path().display().to_string(),
+    ];
+    let out = run_helper(Path::new(SECURITY_BIN), &args, None, &[], timeout).await?;
+    if !out.status.success() {
+        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(CryptoStepError::new(
+            CryptoErrorKind::ProcessFailed,
+            format!("security cms sign failed: {reason}"),
+        ));
+    }
+    tokio::fs::read(output.path()).await.map_err(|e| {
+        CryptoStepError::new(
+            CryptoErrorKind::ProcessFailed,
+            format!("read signed output: {e}"),
+        )
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn sign_opaque_cms(
+    entity: &[u8],
+    signer: &SignerIdentity,
+    timeout: Duration,
+) -> Result<Vec<u8>, CryptoStepError> {
+    let _ = (entity, signer, timeout);
+    Err(CryptoStepError::new(
+        CryptoErrorKind::Unsupported,
+        "S/MIME signing requires macOS (security cms); no backend for this platform yet",
+    ))
+}
+
+#[cfg(test)]
+mod signer_selection_tests {
+    use super::{
+        parse_cert_info, parse_identity_listing, parse_not_after, rank_signer_candidates,
+        split_pem_blocks,
+    };
+
+    #[test]
+    fn identity_listing_parses_hash_and_name() {
+        let out = b"  1) 6222492185D7143D71EABEB7B69F18CC0EF18FF4 \"Arno Wacker\"\n  2) FBFF73A234DC40AFBDFCD3D4604ED52B8669F12A \"rz-leitung@unibw.de\"\n     6 valid identities found\n";
+        let ids = parse_identity_listing(out);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0].0, "6222492185D7143D71EABEB7B69F18CC0EF18FF4");
+        assert_eq!(ids[0].1, "Arno Wacker");
+        assert_eq!(ids[1].1, "rz-leitung@unibw.de");
+    }
+
+    #[test]
+    fn cert_info_parses_fingerprint_enddate_emails() {
+        let out = b"SHA1 Fingerprint=FB:FF:73:A2:34:DC:40:AF:BD:FC:D3:D4:60:4E:D5:2B:86:69:F1:2A\nnotAfter=May  5 07:00:00 2027 GMT\nrz-leitung@unibw.de\n";
+        let info = parse_cert_info(out).expect("must parse");
+        assert_eq!(info.fingerprint, "FBFF73A234DC40AFBDFCD3D4604ED52B8669F12A");
+        assert_eq!(info.not_after.as_deref(), Some("May  5 07:00:00 2027 GMT"));
+        assert_eq!(info.emails, vec!["rz-leitung@unibw.de"]);
+
+        // Older LibreSSL prints the fingerprint without the hash-name prefix.
+        let out = b"Fingerprint=FB:FF:73:A2:34:DC:40:AF:BD:FC:D3:D4:60:4E:D5:2B:86:69:F1:2A\n";
+        let info = parse_cert_info(out).expect("must parse");
+        assert_eq!(info.fingerprint, "FBFF73A234DC40AFBDFCD3D4604ED52B8669F12A");
+    }
+
+    #[test]
+    fn not_after_dates_parse_with_both_paddings() {
+        let a = parse_not_after("May  5 07:00:00 2027 GMT").expect("space-padded");
+        let b = parse_not_after("Nov 05 07:00:00 2027 GMT").expect("zero-padded");
+        assert!(b > a, "November is later than May same year");
+        assert!(parse_not_after("garbage").is_none());
+    }
+
+    #[test]
+    fn ranking_prefers_latest_not_expired() {
+        let now = 1_000_000;
+        let expired = Some("Jan  1 00:00:00 2000 GMT".to_owned());
+        let soon = Some("Jun  1 00:00:00 2030 GMT".to_owned());
+        let later = Some("May  5 07:00:00 2031 GMT".to_owned());
+
+        // Latest non-expired wins over an earlier valid one.
+        let candidates = vec![
+            ("A".to_owned(), "a".to_owned(), soon.clone()),
+            ("B".to_owned(), "b".to_owned(), later.clone()),
+        ];
+        assert_eq!(rank_signer_candidates(&candidates, now), Some(1));
+
+        // Expired candidates never beat a valid one.
+        let candidates = vec![
+            ("A".to_owned(), "a".to_owned(), expired),
+            ("B".to_owned(), "b".to_owned(), soon),
+        ];
+        assert_eq!(rank_signer_candidates(&candidates, now), Some(1));
+
+        // Nothing at all.
+        assert_eq!(rank_signer_candidates(&[], now), None);
+    }
+
+    #[test]
+    fn pem_blocks_split_on_boundaries() {
+        let pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n";
+        let blocks = split_pem_blocks(pem);
+        assert_eq!(blocks.len(), 2);
+        assert!(String::from_utf8_lossy(&blocks[1]).contains("BBBB"));
+    }
+
+    #[test]
+    fn keychain_certificate_listing_parses_hash_and_skid() {
+        let out = b"SHA-1 hash: 6222492185D7143D71EABEB7B69F18CC0EF18FF4\n\
+    \"labl\"<blob>=\"Arno Wacker\"\n\
+    \"skid\"<blob>=0x5A5628E4170F20018D4EB3B6066907F32F268BAE  \"ZV...\"\n\
+SHA-1 hash: AF7DC04AACA5F200E9C1A07A31B20026A4C750EC\n\
+    \"labl\"<blob>=\"Wacker, Arno\"\n\
+    \"skid\"<blob>=0x3C078E14A97711A3A005CE52F6D7A74D3F9E8DB0  \"...\"\n";
+        let certs = super::parse_keychain_certificate_listing(out);
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[0].sha1, "6222492185D7143D71EABEB7B69F18CC0EF18FF4");
+        assert_eq!(certs[0].skid, "5A5628E4170F20018D4EB3B6066907F32F268BAE");
+        assert_eq!(certs[1].skid, "3C078E14A97711A3A005CE52F6D7A74D3F9E8DB0");
+    }
+}
+
+/// Local macOS signing roundtrip against the REAL keychain identity (no
+/// mail is sent — this only exercises selection + `security cms -S` +
+/// extraction). Ignored by default: it depends on the machine's keychain.
+/// Run with: `cargo test signer_roundtrip -- --exact --ignored --nocapture`
+#[cfg(all(test, target_os = "macos"))]
+mod signer_roundtrip {
+    use std::time::Duration;
+
+    use super::super::SecurityCmsBackend;
+    use super::super::backend::DecryptBackend;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    #[tokio::test]
+    #[ignore = "uses the real login keychain (read + sign only, nothing sent)"]
+    async fn selects_identity_signs_and_extract_roundtrips() {
+        let backend = SecurityCmsBackend;
+        // Auto-selection against the first identity's own address is not
+        // possible without knowing an address — use the pin-free path with
+        // the first identity's hash, then sign + verify the roundtrip.
+        let identity = match backend
+            .smime_select_signer("arno.wacker@unibw.de", None, TIMEOUT)
+            .await
+        {
+            Ok(identity) => identity,
+            Err(error) => panic!("no identity for the work address: {error}"),
+        };
+        assert!(!identity.key_id.is_empty());
+
+        let entity = b"Content-Type: text/plain; charset=utf-8\r\n\r\nroundtrip body\r\n";
+        let der = backend
+            .smime_sign(entity, &identity, TIMEOUT)
+            .await
+            .expect("signing must succeed");
+        assert!(!der.is_empty());
+
+        // Opaque signed-data: security cms -D extracts the exact entity back.
+        let input = super::write_temp_file(&der).await.unwrap();
+        let out = std::process::Command::new(super::SECURITY_BIN)
+            .args(["cms", "-D", "-i"])
+            .arg(input.path())
+            .output()
+            .expect("security cms spawn");
+        assert!(out.status.success(), "extract failed");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "Content-Type: text/plain; charset=utf-8\r\n\r\nroundtrip body"
+        );
+    }
+}
+/// `openssl` is a standard tool on every supported platform, so these run
 /// End-to-end openssl signature-verification tests (cross-platform —
 /// `openssl` is a standard tool on every supported platform, so these run
 /// in CI too). Each test generates a throwaway certificate and signs
