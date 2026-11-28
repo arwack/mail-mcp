@@ -780,14 +780,20 @@ fn parse_cert_facts(output: &[u8]) -> Option<(String, Vec<String>, Option<String
 }
 
 /// Parse the subject key ID from `openssl x509 -noout -ext
-/// subjectKeyIdentifier` output (colon-separated hex after the
-/// `X509v3 Subject Key Identifier:` header).
+/// subjectKeyIdentifier` output. The value line is colon-separated hex;
+/// the `X509v3 Subject Key Identifier:` header itself contains
+/// hex-looking letters (`normalize_hex` on it yields garbage —
+/// live-caught when two different certs reported the SAME
+/// signer_key_id), so only a hex-and-colon-only line qualifies.
 fn parse_subject_key_id(output: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(output);
     text.lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.contains(':'))
-        .or_else(|| text.lines().map(str::trim).find(|line| !line.is_empty()))
+        .find(|line| {
+            !line.is_empty()
+                && line.contains(':')
+                && line.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+        })
         .map(normalize_hex)
         .filter(|hex| !hex.is_empty())
 }
@@ -2224,6 +2230,23 @@ mod openssl_file_backend_tests {
         assert_eq!(emails, vec!["rz-leitung@unibw.de"]);
         assert_eq!(not_after.as_deref(), Some("May  5 15:19:37 2027 GMT"));
         assert_eq!(fingerprint, "FBFF73A234DC40AFBDFCD3D4604ED52B8669F12A");
+    }
+
+    #[test]
+    fn subject_key_id_parses_the_hex_line_not_the_header() {
+        // Live-caught: the `X509v3 Subject Key Identifier:` header itself
+        // contains hex-looking letters, so a careless parse produced the
+        // SAME garbage key id for every certificate (two live sends
+        // reported identical signer_key_id values). Only a hex-and-colon
+        // line qualifies.
+        let out = b"X509v3 Subject Key Identifier: \n    31:59:5C:2D:1B:FD:31:FB:52:25:AA:8B:86:B6:A9:D1:F4:A2:15:10\n";
+        assert_eq!(
+            super::parse_subject_key_id(out).as_deref(),
+            Some("31595C2D1BFD31FB5225AA8B86B6A9D1F4A21510")
+        );
+        // Missing extension: openssl prints nothing — the caller falls
+        // back to the fingerprint.
+        assert_eq!(super::parse_subject_key_id(b""), None);
     }
 
     #[tokio::test]
