@@ -127,6 +127,31 @@ pub struct AttachmentInfo {
     pub extracted_text: Option<String>,
 }
 
+/// Structured calendar invitation (RFC 5545 / IMIP) metadata.
+///
+/// Extracted from `text/calendar` parts so invitations are visible to the
+/// agent even when the alternative text/html parts are empty (the
+/// Exchange/Outlook invitation shape). Values are raw iCal values; datetime
+/// fields keep their TZID parameter when present.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct CalendarInfo {
+    /// IMIP method from the Content-Type parameter (e.g. `REQUEST`,
+    /// `CANCEL`, `REPLY`)
+    pub method: Option<String>,
+    /// VEVENT summary
+    pub summary: Option<String>,
+    /// Event start (raw iCal value, TZID kept when qualified)
+    pub dtstart: Option<String>,
+    /// Event end (raw iCal value, TZID kept when qualified)
+    pub dtend: Option<String>,
+    /// Event location
+    pub location: Option<String>,
+    /// Organizer (raw iCal value, may carry a CN parameter)
+    pub organizer: Option<String>,
+    /// VEVENT UID (stable identifier for updates/cancels)
+    pub uid: Option<String>,
+}
+
 /// Full message detail
 ///
 /// Rich representation returned by `imap_get_message`. Includes all headers,
@@ -165,6 +190,10 @@ pub struct MessageDetail {
     pub body_html: Option<String>,
     /// Attachment metadata (up to `MAX_ATTACHMENTS`)
     pub attachments: Option<Vec<AttachmentInfo>>,
+    /// Structured calendar invitation (text/calendar part), if any.
+    /// Absent otherwise — inert for mail without invitations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarInfo>,
     /// S/MIME/PGP status when an encrypted/signed structure was detected for
     /// an account with crypto configured (`MAIL_SMIME_<ID>_ENABLED` /
     /// `MAIL_PGP_<ID>_ENABLED`). Absent otherwise — including every

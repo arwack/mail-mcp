@@ -2230,6 +2230,7 @@ impl MailImapServer {
                     .take(MAX_ATTACHMENTS)
                     .collect(),
             ),
+            calendar: parsed.calendar,
             crypto: crypto_block,
         };
 
