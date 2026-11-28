@@ -29,8 +29,10 @@ use std::time::{Duration, Instant};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
+use base64::Engine as _;
+
 use crate::config_file::{Settings, segments_with_suffix};
-use crate::errors::AppResult;
+use crate::errors::{AppError, AppResult};
 use crate::mime;
 
 use backend::DecryptBackend;
@@ -43,9 +45,9 @@ use subprocess::{GpgBackend, KeychainPassRef, SecurityCmsBackend};
 fn failure_reason(error: backend::CryptoStepError) -> String {
     match error.kind {
         backend::CryptoErrorKind::TimedOut => format!("decryption timed out: {}", error.message),
-        backend::CryptoErrorKind::Unsupported | backend::CryptoErrorKind::ProcessFailed => {
-            error.message
-        }
+        backend::CryptoErrorKind::Unsupported
+        | backend::CryptoErrorKind::ProcessFailed
+        | backend::CryptoErrorKind::NotFound => error.message,
     }
 }
 
@@ -66,6 +68,13 @@ pub struct AccountCryptoConfig {
     pub smime_enabled: bool,
     /// PGP read path enabled (`MAIL_PGP_<ID>_ENABLED=true`)
     pub pgp_enabled: bool,
+    /// S/MIME signing capability (`MAIL_SMIME_<ID>_SIGN_ENABLED=true`)
+    pub sign_enabled: bool,
+    /// Sign outgoing mail by default (`MAIL_SMIME_<ID>_SIGN_DEFAULT`)
+    pub sign_default: bool,
+    /// Pinned signer certificate (`MAIL_SMIME_<ID>_SIGNER_SKID`,
+    /// `security find-identity` hash); unset = auto-selection by From
+    pub signer_skid: Option<String>,
     /// PGP passphrase from `MAIL_PGP_<ID>_PASS` (env)
     pub pgp_pass: Option<SecretString>,
     /// macOS keychain service holding the PGP passphrase
@@ -77,9 +86,9 @@ pub struct AccountCryptoConfig {
 }
 
 impl AccountCryptoConfig {
-    /// Whether this account opted into any crypto read path.
+    /// Whether this account opted into any crypto path.
     pub fn enabled(&self) -> bool {
-        self.smime_enabled || self.pgp_enabled
+        self.smime_enabled || self.pgp_enabled || self.sign_enabled
     }
 }
 
@@ -107,14 +116,31 @@ impl CryptoConfig {
     pub fn load(settings: &Settings) -> AppResult<Self> {
         let mut accounts: BTreeMap<String, AccountCryptoConfig> = BTreeMap::new();
 
-        for segment in segments_with_suffix(settings, "MAIL_SMIME_", "ENABLED") {
-            let key = format!("MAIL_SMIME_{segment}_ENABLED");
-            if crate::config::parse_bool_setting(settings, &key, false)? {
+        // `MAIL_SMIME_<ID>_SIGN` (capability) is discovered as its own
+        // segment suffix — deliberately NOT `..._SIGN_ENABLED`, which the
+        // segment scanner would mis-parse as a phantom `<ID>_SIGN` segment.
+        let mut segments = segments_with_suffix(settings, "MAIL_SMIME_", "ENABLED");
+        segments.extend(segments_with_suffix(settings, "MAIL_SMIME_", "SIGN"));
+        segments.sort();
+        segments.dedup();
+        for segment in segments {
+            let prefix = format!("MAIL_SMIME_{segment}_");
+            if crate::config::parse_bool_setting(settings, &format!("{prefix}ENABLED"), false)? {
                 accounts
                     .entry(segment.to_ascii_lowercase())
                     .or_default()
                     .smime_enabled = true;
             }
+            let account = accounts.entry(segment.to_ascii_lowercase()).or_default();
+            account.sign_enabled =
+                crate::config::parse_bool_setting(settings, &format!("{prefix}SIGN"), false)?;
+            account.sign_default = crate::config::parse_bool_setting(
+                settings,
+                &format!("{prefix}SIGN_DEFAULT"),
+                false,
+            )?;
+            account.signer_skid =
+                setting_value(settings, &format!("{prefix}SIGNER_SKID")).map(str::to_owned);
         }
 
         for segment in segments_with_suffix(settings, "MAIL_PGP_", "ENABLED") {
@@ -248,11 +274,107 @@ pub struct Resolution {
     pub inner: Option<Arc<Vec<u8>>>,
 }
 
+/// Crypto metadata block attached to send-tool responses when the outgoing
+/// message was S/MIME-signed. Absent otherwise — deployments without signing
+/// see byte-identical responses.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
+pub struct SendCryptoBlock {
+    /// Crypto scheme: `smime`
+    pub scheme: String,
+    /// The message was signed (always `true` when this block is present)
+    pub signed: bool,
+    /// Signer common name
+    pub signer_cn: Option<String>,
+    /// Signer email address (the From address the identity was matched for)
+    pub signer_email: Option<String>,
+    /// The `security find-identity` hash of the signer certificate
+    pub signer_key_id: Option<String>,
+    /// Signature digest (SHA-256)
+    pub digest: String,
+    /// Opaque signature with the content embedded (Apple-Mail compatible)
+    pub opaque: bool,
+    /// Whether the signer identity was auto-selected (true) or pinned
+    pub auto_selected: Option<bool>,
+    /// Certificate expiration (RFC 3339), when known
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// A parsed message: transport headers, the MIME entity headers (Content-Type
+/// / Content-Transfer-Encoding) and the raw body.
+struct MessageParts {
+    transport: Vec<(String, String)>,
+    entity_headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// Split a built RFC822 message into its transport headers and the MIME
+/// entity that S/MIME signing covers (Content-Type / Content-Transfer-
+/// Encoding + body — exactly the `send_signed.py` reference structure).
+fn split_message_entity(rfc822: &[u8]) -> Option<MessageParts> {
+    let text = String::from_utf8_lossy(rfc822);
+    let (header_block, body) = text.split_once("\r\n\r\n")?;
+    let mut transport = Vec::new();
+    let mut entity_headers = Vec::new();
+    for line in header_block.split("\r\n") {
+        // Folded (continued) headers belong to their parent line; lettre
+        // messages in practice have single-line headers.
+        let (name, value) = line.split_once(':')?;
+        let lower = name.to_ascii_lowercase();
+        let entry = (name.to_owned(), value.trim().to_owned());
+        if lower == "content-type" || lower == "content-transfer-encoding" {
+            entity_headers.push(entry);
+        } else {
+            transport.push(entry);
+        }
+    }
+    Some(MessageParts {
+        transport,
+        entity_headers,
+        body: body.as_bytes().to_vec(),
+    })
+}
+
+/// Wrap the CMS DER of an opaque signed message in the outer mail: the
+/// original transport headers + `application/pkcs7-mime; smime-type=
+/// signed-data` + base64 body (CRLF line breaks — the Apple-Mail verified
+/// `send_signed.py` layout).
+fn wrap_signed_message(transport_headers: &[(String, String)], der: &[u8]) -> Vec<u8> {
+    use std::fmt::Write as _;
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut wrapped = String::new();
+    for (name, value) in transport_headers {
+        let _ = writeln!(wrapped, "{name}: {value}\r");
+    }
+    let _ = writeln!(
+        wrapped,
+        "Content-Type: application/pkcs7-mime; name=\"smime.p7m\"; smime-type=signed-data\r"
+    );
+    let _ = writeln!(wrapped, "Content-Transfer-Encoding: base64\r");
+    let _ = writeln!(
+        wrapped,
+        "Content-Disposition: attachment; filename=\"smime.p7m\"\r"
+    );
+    wrapped.push_str("\r\n");
+    for chunk in encoded.as_bytes().chunks(76) {
+        wrapped.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        wrapped.push_str("\r\n");
+    }
+    wrapped.into_bytes()
+}
+
 /// Successful decryption cache entry.
 struct CacheEntry {
     inner: Arc<Vec<u8>>,
     block: CryptoBlock,
     inserted_at: Instant,
+    expires_at: Instant,
+}
+
+/// Signer selection cache entry (selection runs several subprocess calls).
+struct SignerCacheEntry {
+    identity: backend::SignerIdentity,
     expires_at: Instant,
 }
 
@@ -272,6 +394,7 @@ pub struct CryptoService {
     pgp_backends: HashMap<String, Arc<GpgBackend>>,
     timeout: Duration,
     cache: Mutex<HashMap<String, CacheEntry>>,
+    signer_cache: Mutex<HashMap<String, SignerCacheEntry>>,
 }
 
 impl CryptoService {
@@ -305,6 +428,7 @@ impl CryptoService {
             pgp_backends,
             timeout: Duration::from_millis(config.timeout_ms.max(1)),
             cache: Mutex::new(HashMap::new()),
+            signer_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -323,6 +447,19 @@ impl CryptoService {
         self.accounts
             .get(account_id)
             .is_some_and(AccountCryptoConfig::enabled)
+    }
+
+    /// Whether an outgoing message for this account will be signed
+    /// (explicit request wins over the account's
+    /// `MAIL_SMIME_<ID>_SIGN_DEFAULT`). Cheap probe for the send path so
+    /// the unsigned flow stays completely untouched.
+    pub fn sign_decision(&self, account_id: &str, requested: Option<bool>) -> bool {
+        match self.accounts.get(account_id) {
+            Some(account) => requested.unwrap_or(account.sign_default),
+            // Unknown to crypto config: only an explicit request enters the
+            // signing path (which then fails closed with a clear message).
+            None => requested == Some(true),
+        }
     }
 
     /// Run the crypto pipeline for one raw message.
@@ -545,6 +682,130 @@ impl CryptoService {
         let mut selected = select_inner(&attachments, inner_part_id, filename)?;
         selected.part_id = format!("{INNER_PART_PREFIX}{}", selected.part_id);
         Some(selected)
+    }
+
+    /// Decide and execute outgoing S/MIME signing (opaque, SHA-256).
+    ///
+    /// `requested` is the agent's explicit `smime_sign` value; `None` follows
+    /// the account's `MAIL_SMIME_<ID>_SIGN_DEFAULT`. Returns `Ok(None)` when
+    /// nothing is requested. **Fail-closed:** when signing is requested but
+    /// impossible (not enabled, no identity, signing error), the call fails
+    /// with an actionable message — the message is never silently sent
+    /// unsigned.
+    pub async fn sign_outgoing(
+        &self,
+        account_id: &str,
+        requested: Option<bool>,
+        rfc822: &[u8],
+        from_email: &str,
+    ) -> AppResult<Option<(Vec<u8>, SendCryptoBlock)>> {
+        let Some(account) = self.accounts.get(account_id) else {
+            if requested == Some(true) {
+                // Explicitly requested but the account has no crypto config:
+                // fail closed — never silently send unsigned.
+                return Err(AppError::invalid(format!(
+                    "S/MIME signing is not configured for account '{account_id}' \
+                     (set MAIL_SMIME_<ID>_SIGN_ENABLED=true)"
+                )));
+            }
+            return Ok(None);
+        };
+        if !requested.unwrap_or(account.sign_default) {
+            return Ok(None);
+        }
+        if !account.sign_enabled {
+            return Err(AppError::invalid(format!(
+                "S/MIME signing is not enabled for account '{account_id}' \
+                 (set MAIL_SMIME_<ID>_SIGN_ENABLED=true)"
+            )));
+        }
+
+        // Signer selection (cached; selection costs several subprocess calls).
+        let cache_key = format!("{account_id}:{from_email}");
+        let identity = match self.signer_from_cache(&cache_key) {
+            Some(identity) => identity,
+            None => {
+                let identity = self
+                    .smime_backend
+                    .smime_select_signer(from_email, account.signer_skid.as_deref(), self.timeout)
+                    .await
+                    .map_err(|error| {
+                        AppError::invalid(format!(
+                            "no usable signing identity for '{from_email}': {}",
+                            error.message
+                        ))
+                    })?;
+                self.signer_to_cache(cache_key, identity.clone());
+                identity
+            }
+        };
+
+        // The signed entity: the message's MIME content (Content-Type +
+        // body), not the transport headers — the send_signed.py/Apple-Mail
+        // structure.
+        let parts = split_message_entity(rfc822).ok_or_else(|| {
+            AppError::invalid("cannot sign: built message is not parseable RFC822".to_owned())
+        })?;
+        let mut entity = Vec::new();
+        for (name, value) in &parts.entity_headers {
+            entity.extend_from_slice(name.as_bytes());
+            entity.extend_from_slice(b": ");
+            entity.extend_from_slice(value.as_bytes());
+            entity.extend_from_slice(b"\r\n");
+        }
+        entity.extend_from_slice(b"\r\n");
+        entity.extend_from_slice(&parts.body);
+
+        let der = self
+            .smime_backend
+            .smime_sign(&entity, &identity, self.timeout)
+            .await
+            .map_err(|error| {
+                AppError::invalid(format!("S/MIME signing failed: {}", error.message))
+            })?;
+
+        let wrapped = wrap_signed_message(&parts.transport, &der);
+        let block = SendCryptoBlock {
+            scheme: "smime".to_owned(),
+            signed: true,
+            signer_cn: (!identity.cn.is_empty()).then(|| identity.cn.clone()),
+            signer_email: Some(identity.email.clone()),
+            signer_key_id: Some(identity.key_id.clone()),
+            digest: "SHA-256".to_owned(),
+            opaque: true,
+            auto_selected: Some(identity.auto_selected),
+            expires_at: identity.expires_at.clone(),
+        };
+        Ok(Some((wrapped, block)))
+    }
+
+    fn signer_from_cache(&self, key: &str) -> Option<backend::SignerIdentity> {
+        let cache = self.signer_cache.lock().ok()?;
+        match cache.get(key) {
+            Some(entry) if entry.expires_at > Instant::now() => Some(entry.identity.clone()),
+            _ => None,
+        }
+    }
+
+    fn signer_to_cache(&self, key: String, identity: backend::SignerIdentity) {
+        let Ok(mut cache) = self.signer_cache.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        cache.retain(|_, entry| entry.expires_at > now);
+        if cache.len() >= CACHE_MAX_ENTRIES {
+            let oldest = cache.keys().next().cloned();
+            if let Some(oldest) = oldest {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            key,
+            SignerCacheEntry {
+                identity,
+                expires_at: now + CACHE_TTL,
+            },
+        );
     }
 
     fn cache_get(&self, key: &str) -> Option<CacheEntry> {
@@ -887,5 +1148,99 @@ dGVzdA=="
         // Miss returns None.
         assert!(super::select_inner(&attachments, Some("9"), None).is_none());
         assert!(super::select_inner(&attachments, None, Some("missing.bin")).is_none());
+    }
+
+    #[test]
+    fn sign_settings_parse() {
+        let config = CryptoConfig::load(&settings(&[
+            ("MAIL_SMIME_WORK_ENABLED", "true"),
+            ("MAIL_SMIME_WORK_SIGN", "true"),
+            ("MAIL_SMIME_WORK_SIGN_DEFAULT", "true"),
+            ("MAIL_SMIME_WORK_SIGNER_SKID", "ABC123"),
+        ]))
+        .unwrap();
+        let account = &config.accounts["work"];
+        assert!(account.sign_enabled);
+        assert!(account.sign_default);
+        assert_eq!(account.signer_skid.as_deref(), Some("ABC123"));
+
+        // Sign config without read config still activates the service.
+        let config =
+            CryptoConfig::load(&settings(&[("MAIL_SMIME_RZLEITUNG_SIGN", "true")])).unwrap();
+        assert!(config.has_enabled_account());
+        let account = &config.accounts["rzleitung"];
+        assert!(account.sign_enabled);
+        assert!(!account.sign_default);
+        assert!(!account.smime_enabled);
+
+        let service = CryptoService::opt_new(&config).expect("service");
+        assert!(!service.sign_decision("rzleitung", None));
+        assert!(service.sign_decision("rzleitung", Some(true)));
+        assert!(!service.sign_decision("rzleitung", Some(false)));
+        assert!(service.sign_decision("unknown", Some(true)));
+        assert!(!service.sign_decision("unknown", None));
+    }
+
+    #[test]
+    fn split_and_wrap_signed_message_roundtrip() {
+        let rfc822 = b"From: a@example.com\r\n\
+To: b@example.com\r\n\
+Subject: test\r\n\
+Message-ID: <x@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=\"BB\"\r\n\
+\r\n\
+--BB\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+hello\r\n\
+--BB--\r\n";
+
+        let parts = super::split_message_entity(rfc822).expect("must split");
+        // Transport headers exclude the MIME entity headers.
+        assert!(
+            parts
+                .transport
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("from"))
+        );
+        assert_eq!(parts.entity_headers.len(), 1);
+        assert!(
+            parts.entity_headers[0]
+                .0
+                .eq_ignore_ascii_case("content-type")
+        );
+        assert!(parts.body.starts_with(b"--BB\r\n"));
+
+        // The wrap carries the transport headers plus the pkcs7-mime part.
+        let der = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let wrapped = super::wrap_signed_message(&parts.transport, &der);
+        let text = String::from_utf8_lossy(&wrapped);
+        assert!(text.contains("From: a@example.com\r\n"));
+        assert!(text.contains("smime-type=signed-data"));
+        assert!(text.contains("Content-Transfer-Encoding: base64"));
+        assert!(text.ends_with("3q2+7w==\r\n") || text.contains("3q2+7w=="));
+        // No CTE of the original message leaks into the transport headers.
+        assert!(
+            !parts
+                .transport
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-transfer-encoding"))
+        );
+
+        // Base64 roundtrip: the wrapped body decodes back to the DER.
+        let body = text.split_once("\r\n\r\n").unwrap().1;
+        let b64: String = body
+            .lines()
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("");
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .unwrap(),
+            der
+        );
     }
 }

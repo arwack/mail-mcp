@@ -49,6 +49,8 @@ pub enum CryptoErrorKind {
     TimedOut,
     /// No backend available for this platform/configuration
     Unsupported,
+    /// A required identity/certificate/secret was not found
+    NotFound,
 }
 
 /// Signature status reported alongside decrypted content, when knowable.
@@ -79,6 +81,26 @@ pub struct DecryptOutcome {
     pub content: Vec<u8>,
     /// Signature metadata when the structure carries a signature
     pub signature: Option<SignatureInfo>,
+}
+
+/// A signing identity resolved for an outgoing message.
+///
+/// The signer certificate must match the From address (Apple-Mail
+/// semantics); among multiple matches the not-expired one with the latest
+/// expiration wins. `key_id` is the `security find-identity` SHA-1 hash,
+/// which `security cms -Z` accepts directly.
+#[derive(Debug, Clone)]
+pub struct SignerIdentity {
+    /// SHA-1 hash of the signer certificate (the `security cms -Z` value)
+    pub key_id: String,
+    /// Signer common name (from the identity listing)
+    pub cn: String,
+    /// The From address this identity was matched for
+    pub email: String,
+    /// Certificate expiration (RFC 3339-ish as reported by openssl)
+    pub expires_at: Option<String>,
+    /// Whether the identity was auto-selected (true) or explicitly pinned
+    pub auto_selected: bool,
 }
 
 /// Decrypt/extract content from S/MIME and PGP payloads.
@@ -112,6 +134,28 @@ pub trait DecryptBackend: Send + Sync {
         raw_mime: &'a [u8],
         timeout: Duration,
     ) -> BoxFuture<'a, Result<SignatureInfo, CryptoStepError>>;
+
+    /// Resolve the signing identity for an outgoing message's From address.
+    /// `skid_override` pins a specific certificate (error if not found);
+    /// otherwise the backend auto-selects: certificates matching the From
+    /// address that have a private key, preferring not-expired with the
+    /// latest expiration. No match is an error (fail-closed — the caller
+    /// must not silently send unsigned).
+    fn smime_select_signer<'a>(
+        &'a self,
+        from_email: &'a str,
+        skid_override: Option<&'a str>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<SignerIdentity, CryptoStepError>>;
+
+    /// Sign a MIME entity opaquely (SHA-256, content embedded, Apple-Mail
+    /// compatible) and return the CMS DER bytes.
+    fn smime_sign<'a>(
+        &'a self,
+        entity: &'a [u8],
+        signer: &'a SignerIdentity,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<Vec<u8>, CryptoStepError>>;
 
     /// Decrypt a PGP payload (armored or binary OpenPGP message).
     fn pgp_decrypt<'a>(

@@ -36,8 +36,11 @@ exactly like `main`.
 | Opaque `signed-data` content extraction + signature verification (`openssl smime -verify`) | ✅ live-verified 22.11. (own opaque-signed sent mail: extracted + `verified: true`) |
 | Clear-signed `multipart/signed` detection + verification (whole raw message, no byte reconstruction) | ✅ fixture-verified (canonical openssl-signed mails) + live in sign-then-envelop inner |
 | Sign-then-envelop inner signature (Ruhl "double layer") | ✅ live-verified 22.11. (`decrypted+signed+verified` all true on real incoming mail) |
+| **Outgoing S/MIME signing (phase 2a)** — `smtp_send/reply/forward` gain `smime_sign`, opaque SHA-256 via `security cms -S`, Apple-Mail structure (`send_signed.py` reference layout) | ✅ implemented 28.11., keychain roundtrip live-verified (auto-selection → sign → byte-identical extract) |
+| Signer auto-selection (From-address match + private key, latest not-expired wins) + `MAIL_SMIME_<ID>_SIGNER_SKID` pin | ✅ implemented 28.11. (real-world fix included: OpenSSL ≥3 prints `SHA1 Fingerprint=…`, and `security cms -Z` needs the SUBJECT KEY ID, not the cert SHA-1 — two different hashes, now handled explicitly) |
 | Signer cert/trust-chain validation (macOS keychain `verify-certificate`) | ⬜ planned (digest validity only for now) |
-| Linux backend: enveloped decrypt via `openssl smime -decrypt` (PEM key files) | ⬜ next step (openssl verify paths are already cross-platform) |
+| Outgoing S/MIME encryption (phase 2b: enveloped-data, recipient certs, Lektion 1+2 tests) | ⬜ next after live sign validation |
+| Linux backend: enveloped decrypt via `openssl smime -decrypt` (PEM key files) | ⬜ deferred until Nova is ready (openssl verify paths are already cross-platform) |
 | Upstream design issue / PR | ⬜ only after macOS + Linux both work |
 
 Signature-verification semantics: `verified: true` means the **signature
