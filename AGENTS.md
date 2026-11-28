@@ -305,7 +305,18 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   temp files per invocation. The `*_PASS_KEYCHAIN_SERVICE` lookup is
   cross-platform since 1.5 — the PGP keychain-service config works on
   Linux unchanged. Enveloped decrypt needs `-inform DER` —
-  the detected payload is raw CMS DER, not a MIME entity. Signing
+  the detected payload is raw CMS DER, not a MIME entity. New MAIL_SMIME_*
+  keys MUST be added to `SMIME_ENV_SUFFIXES` (config_file.rs) — the
+  effective-settings filter silently drops unknown suffixes from the
+  process env before `CryptoConfig::load` sees them (live-caught on
+  Nova; unit tests build Settings directly and bypass the filter).
+  Legacy-encrypted p12 (RC2/3DES, some CA portals e.g. SwissSign):
+  the pkcs12 unlock retries once with `-legacy` on an
+  unsupported-cipher error. Certificate facts parsing: CN is optional
+  (email-only subjects exist in the wild), subject attribute lines are
+  not email addresses, and the SKID is the hex-and-colon line — not
+  the `X509v3 Subject Key Identifier:` header, whose letters look like
+  hex digits. Signing
   availability is per account: platform keychain (macOS) or configured
   key file; default-signing downgrades to unsigned for accounts without
   either (explicit `smime_sign: true` fails closed). PGP secrets:
