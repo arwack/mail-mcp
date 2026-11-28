@@ -43,7 +43,7 @@ exactly like `main`.
 | `text/calendar` invitations (28.11.) | ✅ structured `calendar` block (method/summary/dtstart/dtend/location/organizer/uid, folded lines, TZID kept); empty alternative parts no longer block content — live-verified on a previously invisible save-the-date mail |
 | **Cutover (28.11.)** | ✅ `MAIL_SMIME_<ID>_SIGN_DEFAULT=true` on all five accounts (old binaries ignore the keys silently — safe until each machine updates) |
 | Platform capability downgrade (28.11.) | ✅ default-signing downgrades to unsigned on platforms without a signer backend (Linux until 1.5) — sending never breaks; explicit `smime_sign: true` still fails closed; one-time startup warning |
-| **Linux backend (step 1.5, 28.11.)** — `OpenSslSmimeBackend`: enveloped decrypt + signer selection + opaque SHA-256 signing via `openssl smime` on file-based key material (`MAIL_SMIME_<ID>_KEY` PKCS#12/PEM; passphrase from `MAIL_SMIME_<ID>_PASS` or platform keyring `MAIL_SMIME_<ID>_PASS_KEYCHAIN_SERVICE` — env wins; child-env `-passin env:...`, never argv; p12 unlocked once, cached in memory; 0600 temp files per invocation) | ✅ implemented + fixture-tested cross-platform (decrypt roundtrip p12+PEM, wrong-pass fail-closed, sign→extract→verify roundtrip, SKID pin, From match); live-verification on Nova pending |
+| **Linux backend (step 1.5, 28.11.)** — `OpenSslSmimeBackend`: enveloped decrypt + signer selection + opaque SHA-256 signing via `openssl smime` on file-based key material (`MAIL_SMIME_<ID>_KEY` PKCS#12/PEM; passphrase from `MAIL_SMIME_<ID>_PASS` or platform keyring `MAIL_SMIME_<ID>_PASS_KEYCHAIN_SERVICE` — env wins; child-env `-passin env:...`, never argv; p12 unlocked once, cached in memory; 0600 temp files per invocation) | ✅ **live-verified 29.11. (Nova)**: real Ruhl sign-then-envelop mail decrypts transparent (`decrypted+signed+verified` all true — identical to macOS); signed sends work→default (explicit) and default→work (SIGN_DEFAULT, SwissSign legacy-p12 via `-legacy`), both received `verified: true` |
 | Outgoing S/MIME encryption (phase 2b: enveloped-data, recipient certs, Lektion 1+2 tests) | ⬜ next |
 | Upstream design issue / PR | ⬜ only after macOS + Linux both work |
 
@@ -116,6 +116,23 @@ operational verification error, reported via `failure_reason`).
   keeps passphrases OFF plaintext env files on Linux; the pre-existing
   global `MAIL_PGP_WORK_PASS_KEYCHAIN_SERVICE` now works on Linux
   unchanged. env-pass wins over the keyring (tested hermetically).
+- 29.11. (Nova/Linux): **step 1.5 LIVE-VERIFIED.** Read path: real Ruhl
+  sign-then-envelop mail (rzleitung INBOX) decrypts transparent,
+  `decrypted+signed+verified` all true — identical to the macOS result.
+  Write path: signed send work→default (explicit `smime_sign: true`,
+  signer "Arno Wacker", SHA-256 opaque) and default→work (SIGN_DEFAULT
+  config path, SwissSign legacy p12 unlocked via the `-legacy` retry) —
+  both received `verified: true`. SKID cross-check: the work cert
+  reports `5A5628E4…`, the same subject key id the macOS live test
+  documented. Four live-found bugs fixed on the way (each with a
+  regression test): the env suffix filter dropped the new
+  `MAIL_SMIME_*_KEY/PASS*` keys before config load (unit tests built
+  Settings directly and bypassed it); `parse_cert_facts` demanded a CN
+  (the rzleitung 2025 cert has an email-only subject); subject
+  attribute lines (`emailAddress=…`) were collected as addresses; the
+  SKID parser read the extension header instead of the hex line (every
+  cert reported the same garbage key id). Passphrases live in the GNOME
+  Keyring (secret-tool), no plaintext env files.
 
 ## Living tracker
 
