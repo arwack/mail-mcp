@@ -83,6 +83,13 @@ pub struct AccountCryptoConfig {
     /// Passphrase for the key file (`MAIL_SMIME_<ID>_PASS`; env-only,
     /// never logged, never in subprocess argv)
     pub smime_pass: Option<SecretString>,
+    /// Platform keyring service holding the key-file passphrase
+    /// (`MAIL_SMIME_<ID>_PASS_KEYCHAIN_SERVICE`; macOS keychain /
+    /// Linux secret service — env `PASS` wins, like the PGP backend)
+    pub smime_pass_keychain_service: Option<String>,
+    /// Optional keyring account/attribute name for the passphrase item
+    /// (`MAIL_SMIME_<ID>_PASS_KEYCHAIN_ACCOUNT`)
+    pub smime_pass_keychain_account: Option<String>,
     /// PGP passphrase from `MAIL_PGP_<ID>_PASS` (env)
     pub pgp_pass: Option<SecretString>,
     /// macOS keychain service holding the PGP passphrase
@@ -153,6 +160,12 @@ impl CryptoConfig {
                 setting_value(settings, &format!("{prefix}KEY")).map(std::path::PathBuf::from);
             account.smime_pass = setting_value(settings, &format!("{prefix}PASS"))
                 .map(|v| SecretString::new(v.to_owned().into()));
+            account.smime_pass_keychain_service =
+                setting_value(settings, &format!("{prefix}PASS_KEYCHAIN_SERVICE"))
+                    .map(str::to_owned);
+            account.smime_pass_keychain_account =
+                setting_value(settings, &format!("{prefix}PASS_KEYCHAIN_ACCOUNT"))
+                    .map(str::to_owned);
         }
 
         for segment in segments_with_suffix(settings, "MAIL_PGP_", "ENABLED") {
@@ -444,10 +457,19 @@ impl CryptoService {
         let mut smime_backends = HashMap::new();
         for (account_id, account) in &config.accounts {
             let backend: Arc<dyn DecryptBackend> = match &account.smime_key {
-                Some(key_path) => Arc::new(OpenSslSmimeBackend::new(
-                    key_path.clone(),
-                    account.smime_pass.clone(),
-                )),
+                Some(key_path) => {
+                    let keychain = account.smime_pass_keychain_service.as_ref().map(|service| {
+                        KeychainPassRef {
+                            service: service.clone(),
+                            account: account.smime_pass_keychain_account.clone(),
+                        }
+                    });
+                    Arc::new(OpenSslSmimeBackend::new(
+                        key_path.clone(),
+                        account.smime_pass.clone(),
+                        keychain,
+                    ))
+                }
                 None => Arc::new(SecurityCmsBackend),
             };
             smime_backends.insert(account_id.clone(), backend);
@@ -1266,6 +1288,11 @@ dGVzdA=="
             ("MAIL_SMIME_WORK_SIGNER_SKID", "ABC123"),
             ("MAIL_SMIME_WORK_KEY", "/tmp/work.p12"),
             ("MAIL_SMIME_WORK_PASS", "secret-pass"),
+            (
+                "MAIL_SMIME_WORK_PASS_KEYCHAIN_SERVICE",
+                "mail-mcp-smime-work",
+            ),
+            ("MAIL_SMIME_WORK_PASS_KEYCHAIN_ACCOUNT", "awa"),
         ]))
         .unwrap();
         let account = &config.accounts["work"];
@@ -1279,6 +1306,13 @@ dGVzdA=="
             Some(std::path::Path::new("/tmp/work.p12"))
         );
         assert!(account.smime_pass.is_some());
+        // Platform keyring reference (macOS keychain / Linux secret
+        // service); the env `PASS` wins at resolution time.
+        assert_eq!(
+            account.smime_pass_keychain_service.as_deref(),
+            Some("mail-mcp-smime-work")
+        );
+        assert_eq!(account.smime_pass_keychain_account.as_deref(), Some("awa"));
         // No phantom segments from the scanner (the historical
         // `..._SIGN_ENABLED` collision class): exactly one account.
         assert_eq!(config.accounts.len(), 1);
