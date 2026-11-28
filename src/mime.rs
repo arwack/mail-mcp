@@ -132,6 +132,20 @@ fn walk_parts(
             {
                 *body_html = Some(ammonia::clean(&html));
             }
+
+            // Other text/* bodies (text/markdown is real-world S/MIME mail
+            // content; text/csv and friends usually come as attachments
+            // with filenames and are caught above) are message content, not
+            // noise — surface them as the plain text body when no
+            // text/plain part exists.
+            if ctype.starts_with("text/")
+                && ctype != "text/plain"
+                && ctype != "text/html"
+                && body_text.is_none()
+                && let Ok(text) = part.get_body()
+            {
+                *body_text = Some(text);
+            }
         }
 
         if is_attachment {
@@ -353,6 +367,46 @@ mod tests {
         let input = "a😀b😀c".to_owned();
         let out = truncate_chars(input, 4);
         assert_eq!(out, "a😀b😀");
+    }
+
+    /// Other `text/*` bodies (real world: `text/markdown` inside S/MIME
+    /// signed-data) are surfaced as the text body — they are message
+    /// content, not invisible parts.
+    #[test]
+    fn extracts_markdown_and_other_text_bodies() {
+        let raw = b"From: a@example.com\r\n\
+Subject: markdown body\r\n\
+Content-Type: text/markdown; charset=\"UTF-8\"\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\
+\r\n\
+Hi Arno,\r\n\
+\r\n\
+l=C3=BCuft.\r\n";
+        let parsed = parse_message(raw, 1_000, false, false, 10_000).unwrap();
+        assert_eq!(
+            parsed.body_text.as_deref(),
+            Some("Hi Arno,\r\n\r\nlüuft.\r\n")
+        );
+        assert!(parsed.attachments.is_empty());
+
+        // In a multipart/alternative, the first candidate wins in walk
+        // order (single-pass extraction, matching the existing text/plain
+        // semantics). The real-world shape for this bug was a SINGLE-part
+        // text/markdown S/MIME body; mixed markdown+plain alternatives are
+        // exotic, and either alternative is readable content.
+        let raw_alt = b"Content-Type: multipart/alternative; boundary=BB\r\n\
+\r\n\
+--BB\r\n\
+Content-Type: text/markdown\r\n\
+\r\n\
+markdown variant\r\n\
+--BB\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+plain variant\r\n\
+--BB--\r\n";
+        let parsed = parse_message(raw_alt, 1_000, false, false, 10_000).unwrap();
+        assert_eq!(parsed.body_text.as_deref(), Some("markdown variant"));
     }
 
     /// Tests that `curated_headers` filters headers unless `include_all` is true.
