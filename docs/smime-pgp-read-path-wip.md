@@ -43,7 +43,7 @@ exactly like `main`.
 | `text/calendar` invitations (28.11.) | ✅ structured `calendar` block (method/summary/dtstart/dtend/location/organizer/uid, folded lines, TZID kept); empty alternative parts no longer block content — live-verified on a previously invisible save-the-date mail |
 | **Cutover (28.11.)** | ✅ `MAIL_SMIME_<ID>_SIGN_DEFAULT=true` on all five accounts (old binaries ignore the keys silently — safe until each machine updates) |
 | Platform capability downgrade (28.11.) | ✅ default-signing downgrades to unsigned on platforms without a signer backend (Linux until 1.5) — sending never breaks; explicit `smime_sign: true` still fails closed; one-time startup warning |
-| **Linux backend (step 1.5, 28.11.)** — `OpenSslSmimeBackend`: enveloped decrypt + signer selection + opaque SHA-256 signing via `openssl smime` on file-based key material (`MAIL_SMIME_<ID>_KEY` PKCS#12/PEM + `MAIL_SMIME_<ID>_PASS`, passphrase via child env, never argv; p12 unlocked once, cached in memory; 0600 temp files per invocation) | ✅ implemented + fixture-tested cross-platform (decrypt roundtrip p12+PEM, wrong-pass fail-closed, sign→extract→verify roundtrip, SKID pin, From match); live-verification on Nova pending |
+| **Linux backend (step 1.5, 28.11.)** — `OpenSslSmimeBackend`: enveloped decrypt + signer selection + opaque SHA-256 signing via `openssl smime` on file-based key material (`MAIL_SMIME_<ID>_KEY` PKCS#12/PEM; passphrase from `MAIL_SMIME_<ID>_PASS` or platform keyring `MAIL_SMIME_<ID>_PASS_KEYCHAIN_SERVICE` — env wins; child-env `-passin env:...`, never argv; p12 unlocked once, cached in memory; 0600 temp files per invocation) | ✅ implemented + fixture-tested cross-platform (decrypt roundtrip p12+PEM, wrong-pass fail-closed, sign→extract→verify roundtrip, SKID pin, From match); live-verification on Nova pending |
 | Outgoing S/MIME encryption (phase 2b: enveloped-data, recipient certs, Lektion 1+2 tests) | ⬜ next |
 | Upstream design issue / PR | ⬜ only after macOS + Linux both work |
 
@@ -72,9 +72,11 @@ operational verification error, reported via `failure_reason`).
   `MAIL_CRYPTO_TIMEOUT_MS` (default 30 000). Step 1.5 adds the
   file-based S/MIME backend: `MAIL_SMIME_<ID>_KEY` (PKCS#12 or PEM with
   key + certificate — selects the `openssl smime` backend for the
-  account on any platform) and `MAIL_SMIME_<ID>_PASS` (env-only
-  passphrase; injected into the openssl child environment, referenced
-  via `-passin env:...`, never argv/log).
+  account on any platform) and its passphrase sources
+  `MAIL_SMIME_<ID>_PASS` (env) or `MAIL_SMIME_<ID>_PASS_KEYCHAIN_SERVICE`
+  / `_ACCOUNT` (platform keyring: macOS keychain / Linux secret service
+  via `secret-tool`; env wins) — injected into the openssl child
+  environment, referenced via `-passin env:...`, never argv/log.
 
 ## Verification log (keep appending)
 
@@ -107,6 +109,13 @@ operational verification error, reported via `failure_reason`).
   directly, which is why the macOS path never hit this. Also fixed two
   pre-existing Linux-only clippy lints in the cfg-gated blocks
   (`needless_return` — invisible on macOS where the blocks vanish).
+  Keyring parity added same day (user security review): the
+  `*_PASS_KEYCHAIN_SERVICE` lookup is now cross-platform (macOS
+  `security find-generic-password` / Linux `secret-tool lookup service
+  <name>`, GNOME Keyring — encrypted at rest, auto-unlocked at login) —
+  keeps passphrases OFF plaintext env files on Linux; the pre-existing
+  global `MAIL_PGP_WORK_PASS_KEYCHAIN_SERVICE` now works on Linux
+  unchanged. env-pass wins over the keyring (tested hermetically).
 
 ## Living tracker
 

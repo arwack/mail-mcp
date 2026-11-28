@@ -476,11 +476,13 @@ Optional S/MIME + PGP read path (per account; all default off — see
 - `MAIL_SMIME_<ACCOUNT>_SIGN_DEFAULT` (default `false`): sign outgoing mail automatically when the agent does not pass `smime_sign`
 - `MAIL_SMIME_<ACCOUNT>_SIGNER_SKID` (optional): pin the signer certificate by subject key ID (`security find-certificate -Z` value); unset = auto-selection (certificate matching the From address with a private key, not expired, latest expiration wins). **Fail-closed:** a requested-but-impossible signature aborts the send — never a silent unsigned fallback.
 - `MAIL_SMIME_<ACCOUNT>_KEY` (optional): path to file-based key material — a PKCS#12 bundle or a PEM file containing private key and certificate. Selects the `openssl smime` file backend for the account on any platform (the platform parity backend for Linux/Windows; accounts without it keep the macOS keychain backend). The PKCS#12 is unlocked once per process, the extracted key/cert PEM cached in memory; every helper invocation writes them to 0600 temp files (openssl needs paths).
-- `MAIL_SMIME_<ACCOUNT>_PASS` (optional): passphrase for the key file (env-only; fed to the openssl child via its environment for `-passin env:...` — never in argv, never logged).
+- `MAIL_SMIME_<ACCOUNT>_PASS` (optional): passphrase for the key file from the environment (fed to the openssl child via its environment for `-passin env:...` — never in argv, never logged).
+- `MAIL_SMIME_<ACCOUNT>_PASS_KEYCHAIN_SERVICE` (optional): platform keyring item holding the passphrase — macOS keychain (`security find-generic-password`) or Linux secret service (`secret-tool lookup service <service>`, e.g. GNOME Keyring; encrypted at rest, auto-unlocked at login). `MAIL_SMIME_<ACCOUNT>_PASS` wins when both are set. Prefer this over the env value: no plaintext secrets on disk.
+- `MAIL_SMIME_<ACCOUNT>_PASS_KEYCHAIN_ACCOUNT` (optional): account attribute for the keyring item lookup.
 - `MAIL_PGP_<ACCOUNT>_ENABLED` (default `false`): same for PGP/MIME and inline PGP, via `gpg`
 - `MAIL_PGP_<ACCOUNT>_PASS` (optional): PGP key passphrase from the environment
-- `MAIL_PGP_<ACCOUNT>_PASS_KEYCHAIN_SERVICE` (optional, macOS): keychain item holding the passphrase (lookup via `security find-generic-password -w -s <service>`); `MAIL_PGP_<ACCOUNT>_PASS` wins when both are set
-- `MAIL_PGP_<ACCOUNT>_PASS_KEYCHAIN_ACCOUNT` (optional, macOS): account name for the keychain item
+- `MAIL_PGP_<ACCOUNT>_PASS_KEYCHAIN_SERVICE` (optional): keyring item holding the passphrase — macOS keychain via `security find-generic-password -w -s <service>`, Linux secret service via `secret-tool lookup service <service>` (e.g. GNOME Keyring); `MAIL_PGP_<ACCOUNT>_PASS` wins when both are set
+- `MAIL_PGP_<ACCOUNT>_PASS_KEYCHAIN_ACCOUNT` (optional): account name for the keyring item lookup
 - `MAIL_PGP_<ACCOUNT>_GPG_BIN` (default `gpg`): gpg binary override
 
 Transport (see `docs/advanced-configuration.md#remote-http-transport`):
@@ -571,11 +573,11 @@ private key never leaves the login keychain) or `openssl smime` on
 file-based key material (`MAIL_SMIME_<ACCOUNT>_KEY`, any platform —
 step 1.5 platform parity; the passphrase rides the child environment,
 never argv). PGP uses `gpg` with the passphrase fed on stdin (fd 0) —
-from `MAIL_PGP_<ACCOUNT>_PASS` or the macOS keychain. On platforms
-without a backend, detected structures get a `crypto` block with a
-clear `failure_reason`. Decrypted content is never logged; successful
-decryptions are cached in memory (bounded) so a body read plus
-attachment downloads decrypt once.
+from `MAIL_PGP_<ACCOUNT>_PASS` or the platform keyring (macOS keychain /
+Linux secret service). On platforms without a backend, detected
+structures get a `crypto` block with a clear `failure_reason`.
+Decrypted content is never logged; successful decryptions are cached in
+memory (bounded) so a body read plus attachment downloads decrypt once.
 
 ## Implementation Notes for Next Artifact
 

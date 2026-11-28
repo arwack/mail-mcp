@@ -461,9 +461,12 @@ struct SmimeSignerInfo {
 
 /// File-based S/MIME backend (`MAIL_SMIME_<ID>_KEY`): the key material
 /// lives in a PKCS#12 or PEM file, its passphrase in
-/// `MAIL_SMIME_<ID>_PASS` (env-only). This is the platform-parity
-/// backend for systems without a keychain (Linux/Windows); accounts on
-/// macOS keep the keychain backend unless a key file is configured.
+/// `MAIL_SMIME_<ID>_PASS` (env) or the platform keyring
+/// (`MAIL_SMIME_<ID>_PASS_KEYCHAIN_SERVICE` — macOS keychain / Linux
+/// secret service; env wins, mirroring the PGP backend). This is the
+/// platform-parity backend for systems without a keychain
+/// (Linux/Windows); accounts on macOS keep the keychain backend unless
+/// a key file is configured.
 ///
 /// Contract: the PKCS#12 is unlocked once via `openssl pkcs12` and the
 /// extracted key/cert PEM cached in memory; every helper invocation
@@ -473,40 +476,77 @@ struct SmimeSignerInfo {
 /// signature verification already uses.
 pub struct OpenSslSmimeBackend {
     key_path: PathBuf,
-    /// Passphrase configured (`MAIL_SMIME_<ID>_PASS`)
-    have_pass: bool,
-    /// Child environment carrying the passphrase for `-passin env:...`
-    extra_env: Vec<(String, String)>,
+    /// Passphrase from `MAIL_SMIME_<ID>_PASS` (env) — wins over the keyring
+    pass: Option<SecretString>,
+    /// Platform keyring location of the passphrase, if configured
+    keychain: Option<KeychainPassRef>,
+    /// Resolved passphrase (env wins, then keyring); looked up at most
+    /// once per process
+    resolved_pass: std::sync::Mutex<Option<Option<SecretString>>>,
     /// Unlocked key material (extraction is paid once per process)
     material: std::sync::Mutex<Option<std::sync::Arc<SmimeKeyMaterial>>>,
 }
 
 impl OpenSslSmimeBackend {
-    /// Build the backend from per-account settings. `pass` unlocks the
-    /// PKCS#12/encrypted-PEM key file; it rides the child environment
-    /// of every openssl invocation (`-passin env:...`), never argv.
-    pub fn new(key_path: PathBuf, pass: Option<SecretString>) -> Self {
-        let (have_pass, extra_env) = match pass.as_ref() {
-            Some(pass) => (
-                true,
-                vec![(OPENSSL_PASS_ENV.to_owned(), pass.expose_secret().to_owned())],
-            ),
-            None => (false, Vec::new()),
-        };
+    /// Build the backend from per-account settings. `pass` (env) or the
+    /// platform keyring unlocks the PKCS#12/encrypted-PEM key file; the
+    /// resolved value rides the child environment of every openssl
+    /// invocation (`-passin env:...`), never argv.
+    pub fn new(
+        key_path: PathBuf,
+        pass: Option<SecretString>,
+        keychain: Option<KeychainPassRef>,
+    ) -> Self {
         Self {
             key_path,
-            have_pass,
-            extra_env,
+            pass,
+            keychain,
+            resolved_pass: std::sync::Mutex::new(None),
             material: std::sync::Mutex::new(None),
         }
     }
 
-    /// Appends the `-passin env:...` pair when a passphrase is
-    /// configured.
-    fn push_passin(&self, args: &mut Vec<String>) {
-        if self.have_pass {
-            args.push("-passin".to_owned());
-            args.push(format!("env:{OPENSSL_PASS_ENV}"));
+    /// Resolve the passphrase: the env-configured value wins, then the
+    /// platform keyring, then `None` (an encrypted key file without any
+    /// passphrase then fails with the helper's bounded reason). Cached:
+    /// at most one keyring lookup per process.
+    async fn resolve_pass(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<SecretString>, CryptoStepError> {
+        if let Some(cached) = self
+            .resolved_pass
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            return Ok(cached);
+        }
+        let resolved = if let Some(pass) = &self.pass {
+            Some(pass.clone())
+        } else if let Some(keychain) = &self.keychain {
+            let bytes = read_keychain_password(keychain, timeout).await?;
+            Some(SecretString::new(
+                String::from_utf8_lossy(&bytes).trim_end().to_owned().into(),
+            ))
+        } else {
+            None
+        };
+        if let Ok(mut guard) = self.resolved_pass.lock() {
+            *guard = Some(resolved.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Child environment and argv suffix carrying a resolved passphrase
+    /// to openssl (`-passin env:...`).
+    fn passin(pass: Option<&SecretString>) -> (Vec<(String, String)>, Vec<String>) {
+        match pass {
+            Some(pass) => (
+                vec![(OPENSSL_PASS_ENV.to_owned(), pass.expose_secret().to_owned())],
+                vec!["-passin".to_owned(), format!("env:{OPENSSL_PASS_ENV}")],
+            ),
+            None => (Vec::new(), Vec::new()),
         }
     }
 
@@ -521,6 +561,8 @@ impl OpenSslSmimeBackend {
             return Ok(cached);
         }
 
+        let pass = self.resolve_pass(timeout).await?;
+        let (pass_env, pass_args) = Self::passin(pass.as_ref());
         let bytes = tokio::fs::read(&self.key_path).await.map_err(|e| {
             CryptoStepError::new(
                 CryptoErrorKind::NotFound,
@@ -541,8 +583,8 @@ impl OpenSslSmimeBackend {
                 self.key_path.display().to_string(),
                 "-nodes".to_owned(),
             ];
-            self.push_passin(&mut args);
-            let out = run_helper(&openssl_bin(), &args, None, &self.extra_env, timeout).await?;
+            args.extend(pass_args);
+            let out = run_helper(&openssl_bin(), &args, None, &pass_env, timeout).await?;
             if !out.status.success() {
                 let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 return Err(CryptoStepError::new(
@@ -746,6 +788,8 @@ impl DecryptBackend for OpenSslSmimeBackend {
     ) -> BoxFuture<'a, Result<DecryptOutcome, CryptoStepError>> {
         Box::pin(async move {
             let material = self.material(timeout).await?;
+            let pass = self.resolve_pass(timeout).await?;
+            let (pass_env, pass_args) = Self::passin(pass.as_ref());
             let input = write_temp_file(der).await?;
             let key = write_temp_file(&material.key_pem).await?;
             let recip = write_temp_file(&material.cert_pem).await?;
@@ -765,8 +809,8 @@ impl DecryptBackend for OpenSslSmimeBackend {
                 "-recip".to_owned(),
                 recip.path().display().to_string(),
             ];
-            self.push_passin(&mut args);
-            let out = run_helper(&openssl_bin(), &args, None, &self.extra_env, timeout).await?;
+            args.extend(pass_args);
+            let out = run_helper(&openssl_bin(), &args, None, &pass_env, timeout).await?;
             if out.status.success() {
                 return Ok(DecryptOutcome {
                     content: out.stdout,
@@ -889,6 +933,8 @@ impl DecryptBackend for OpenSslSmimeBackend {
             // the file is the source of truth (the identity carries the
             // reported metadata only).
             let material = self.material(timeout).await?;
+            let pass = self.resolve_pass(timeout).await?;
+            let (pass_env, pass_args) = Self::passin(pass.as_ref());
             let input = write_temp_file(entity).await?;
             let key = write_temp_file(&material.key_pem).await?;
             let signer = write_temp_file(&material.cert_pem).await?;
@@ -917,8 +963,8 @@ impl DecryptBackend for OpenSslSmimeBackend {
                 args.push("-certfile".to_owned());
                 args.push(chain.path().display().to_string());
             }
-            self.push_passin(&mut args);
-            let out = run_helper(&openssl_bin(), &args, None, &self.extra_env, timeout).await?;
+            args.extend(pass_args);
+            let out = run_helper(&openssl_bin(), &args, None, &pass_env, timeout).await?;
             if out.status.success() {
                 return Ok(out.stdout);
             }
@@ -944,11 +990,11 @@ impl DecryptBackend for OpenSslSmimeBackend {
     }
 }
 
-/// Reference to a passphrase stored in the macOS keychain.
-// Constructed from config on every platform (the keychain service
-// names sync across machines), but only read by the cfg(macos)
-// passphrase lookup.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Reference to a passphrase stored in the platform keyring: the macOS
+/// keychain (`security find-generic-password`) or the Linux secret
+/// service (`secret-tool lookup service <service> [account <account>]`,
+/// e.g. GNOME Keyring). Constructed from config on every platform; the
+/// lookup itself is platform-gated below.
 #[derive(Debug, Clone)]
 pub struct KeychainPassRef {
     /// Keychain item service name (`-s`)
@@ -1172,21 +1218,18 @@ fn classify_gpg_signature(stderr: &[u8]) -> Option<SignatureInfo> {
     None
 }
 
-/// Read a passphrase from the macOS keychain via `security
-/// find-generic-password -w`. The value never appears in process arguments.
+/// Read a passphrase from the platform keyring. The value never appears
+/// in process arguments and is never logged.
+///
+/// - macOS: `security find-generic-password -w -s <service> [-a <account>]`
+/// - Linux: `secret-tool lookup service <service> [account <account>]`
+///   (secret service / GNOME Keyring; the login keyring is encrypted at
+///   rest and auto-unlocked at login — the same protection model as the
+///   macOS keychain).
 async fn read_keychain_password(
     keychain: &KeychainPassRef,
     timeout: Duration,
 ) -> Result<Vec<u8>, CryptoStepError> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (keychain, timeout);
-        Err(CryptoStepError::new(
-            CryptoErrorKind::Unsupported,
-            "PGP passphrase keychain lookup requires macOS (MAIL_PGP_<ID>_PASS_KEYCHAIN_SERVICE)",
-        ))
-    }
-
     #[cfg(target_os = "macos")]
     {
         let mut args = vec![
@@ -1207,6 +1250,47 @@ async fn read_keychain_password(
         Err(CryptoStepError::new(
             CryptoErrorKind::ProcessFailed,
             format!("keychain lookup for passphrase failed: {reason}"),
+        ))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // secret-tool lookup exits 1 with empty output when no item
+        // matches (verified) — a distinct NotFound with the configured
+        // names so the operator can fix the right key.
+        let mut args = vec![
+            "lookup".to_owned(),
+            "service".to_owned(),
+            keychain.service.clone(),
+        ];
+        if let Some(account) = &keychain.account {
+            args.push("account".to_owned());
+            args.push(account.clone());
+        }
+        let out = run_helper(Path::new("secret-tool"), &args, None, &[], timeout).await?;
+        if out.status.success() && !out.stdout.is_empty() {
+            return Ok(out.stdout);
+        }
+        if out.stdout.is_empty() && out.stderr.is_empty() {
+            return Err(CryptoStepError::new(
+                CryptoErrorKind::NotFound,
+                format!(
+                    "no keyring item for service '{}'{} — store it with \
+                     `secret-tool store --label=... service {}`",
+                    keychain.service,
+                    keychain
+                        .account
+                        .as_ref()
+                        .map(|a| format!(" account '{a}'"))
+                        .unwrap_or_default(),
+                    keychain.service
+                ),
+            ));
+        }
+        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(CryptoStepError::new(
+            CryptoErrorKind::ProcessFailed,
+            format!("keyring lookup failed: {reason}"),
         ))
     }
 }
@@ -2071,6 +2155,7 @@ mod openssl_file_backend_tests {
         OpenSslSmimeBackend::new(
             key.to_path_buf(),
             Some(SecretString::new(FIXTURE_PASS.to_owned().into())),
+            None,
         )
     }
 
@@ -2105,6 +2190,7 @@ mod openssl_file_backend_tests {
         let backend = OpenSslSmimeBackend::new(
             fixture.p12.clone(),
             Some(SecretString::new("wrong-fixture-pass".to_owned().into())),
+            None,
         );
         let error = backend
             .smime_enveloped(&enveloped, TIMEOUT)
@@ -2117,10 +2203,34 @@ mod openssl_file_backend_tests {
     }
 
     #[tokio::test]
+    async fn env_passphrase_wins_over_the_keyring() {
+        // The env-configured passphrase must win over the platform
+        // keyring (same order as the PGP backend) — proven here with a
+        // keyring reference that has no matching item: the operation
+        // still succeeds because the keyring is never consulted.
+        let fixture = Throwaway::new();
+        let enveloped = fixture.encrypt(b"env wins body\r\n");
+        let backend = OpenSslSmimeBackend::new(
+            fixture.p12.clone(),
+            Some(SecretString::new(FIXTURE_PASS.to_owned().into())),
+            Some(super::super::KeychainPassRef {
+                service: "mail-mcp-fixture-not-stored".to_owned(),
+                account: None,
+            }),
+        );
+        let outcome = backend
+            .smime_enveloped(&enveloped, TIMEOUT)
+            .await
+            .expect("env passphrase must win without touching the keyring");
+        assert!(outcome.content.windows(8).any(|w| w == b"env wins"));
+    }
+
+    #[tokio::test]
     async fn missing_key_file_is_not_found() {
         let backend = OpenSslSmimeBackend::new(
             PathBuf::from("/nonexistent/mail-mcp-fixture.p12"),
             Some(SecretString::new(FIXTURE_PASS.to_owned().into())),
+            None,
         );
         let error = backend
             .smime_enveloped(b"not-der", TIMEOUT)
