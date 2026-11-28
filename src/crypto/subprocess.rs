@@ -584,7 +584,18 @@ impl OpenSslSmimeBackend {
                 "-nodes".to_owned(),
             ];
             args.extend(pass_args);
-            let out = run_helper(&openssl_bin(), &args, None, &pass_env, timeout).await?;
+            let mut out = run_helper(&openssl_bin(), &args, None, &pass_env, timeout).await?;
+            // OpenSSL 3+/4 gate legacy PBE ciphers (RC2-40-CBC et al.)
+            // behind the legacy provider — some CA portals still export
+            // such pfx files (live case: SwissSign 2024). Retry once
+            // with `-legacy` when the failure is an unsupported-cipher
+            // error; anything else (wrong passphrase → "Mac verify
+            // error") fails fast with its own reason.
+            if !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("unsupported")
+            {
+                args.push("-legacy".to_owned());
+                out = run_helper(&openssl_bin(), &args, None, &pass_env, timeout).await?;
+            }
             if !out.status.success() {
                 let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 return Err(CryptoStepError::new(
@@ -2062,6 +2073,7 @@ mod openssl_file_backend_tests {
         dir: tempfile::TempDir,
         cert: PathBuf,
         p12: PathBuf,
+        legacy_p12: PathBuf,
         pem: PathBuf,
     }
 
@@ -2117,6 +2129,32 @@ mod openssl_file_backend_tests {
             ]);
             assert!(out.status.success(), "fixture pkcs12 export failed");
 
+            // Legacy-encrypted variant (RC2-40-CBC cert bag + 3DES key
+            // bag): the class some CA portals still export (live case:
+            // SwissSign 2024) — readable only via the legacy provider on
+            // OpenSSL 3+/4. Creating it needs `-legacy` there too.
+            let legacy = dir.path().join("legacy.p12");
+            let out = Self::openssl(&[
+                "pkcs12",
+                "-export",
+                "-legacy",
+                "-in",
+                cert.to_str().unwrap(),
+                "-inkey",
+                key.to_str().unwrap(),
+                "-out",
+                legacy.to_str().unwrap(),
+                "-name",
+                "fixture-legacy",
+                "-passout",
+                &format!("pass:{FIXTURE_PASS}"),
+                "-certpbe",
+                "PBE-SHA1-RC2-40",
+                "-keypbe",
+                "PBE-SHA1-3DES",
+            ]);
+            assert!(out.status.success(), "fixture legacy pkcs12 export failed");
+
             let key_pem = std::fs::read(&key).unwrap();
             let cert_pem = std::fs::read(&cert).unwrap();
             let mut combined = key_pem;
@@ -2127,6 +2165,7 @@ mod openssl_file_backend_tests {
                 dir,
                 cert,
                 p12,
+                legacy_p12: legacy,
                 pem,
             }
         }
@@ -2181,6 +2220,22 @@ mod openssl_file_backend_tests {
             .await
             .expect("decryption must succeed");
         assert!(outcome.content.windows(4).any(|w| w == b"pem "));
+    }
+
+    #[tokio::test]
+    async fn decrypts_legacy_pkcs12_via_legacy_provider_retry() {
+        // RC2/3DES-encrypted p12 (CA-portal export class, live case:
+        // SwissSign 2024): the first plain unlock fails with an
+        // unsupported-cipher error on OpenSSL 3+/4 and the backend
+        // retries with `-legacy`.
+        let fixture = Throwaway::new();
+        let inner = b"legacy fixture body\r\n";
+        let enveloped = fixture.encrypt(inner);
+        let outcome = backend(&fixture.legacy_p12)
+            .smime_enveloped(&enveloped, TIMEOUT)
+            .await
+            .expect("legacy p12 must unlock via the -legacy retry");
+        assert_eq!(outcome.content, inner);
     }
 
     #[tokio::test]
