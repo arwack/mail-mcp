@@ -291,15 +291,27 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   (`/usr/bin/security cms -D` on macOS for S/MIME; `gpg` for PGP, passphrase
   via stdin fd 0) behind the `DecryptBackend` trait
   (`src/crypto/backend.rs`) — a native-Rust backend replaces them there
-  without touching orchestration. PGP secrets: `MAIL_PGP_<ID>_PASS` (env) or
+  without touching orchestration. Step 1.5 adds `OpenSslSmimeBackend`
+  (`src/crypto/subprocess.rs`): `openssl smime` on file-based key material
+  — `MAIL_SMIME_<ID>_KEY` (PKCS#12 or PEM with private key + certificate;
+  selects the file backend for the account on ANY platform, including
+  macOS) and `MAIL_SMIME_<ID>_PASS` (env-only passphrase; injected into
+  the openssl child environment for `-passin env:...`, never argv/log;
+  p12 unlocked once per process, extracted PEM cached in memory, 0600
+  temp files per invocation). Enveloped decrypt needs `-inform DER` —
+  the detected payload is raw CMS DER, not a MIME entity. Signing
+  availability is per account: platform keychain (macOS) or configured
+  key file; default-signing downgrades to unsigned for accounts without
+  either (explicit `smime_sign: true` fails closed). PGP secrets:
+  `MAIL_PGP_<ID>_PASS` (env) or
   `MAIL_PGP_<ID>_PASS_KEYCHAIN_SERVICE`/`_ACCOUNT` (macOS keychain, lookup
   via `security find-generic-password -w`); never log or echo either.
   `MAIL_PGP_<ID>_GPG_BIN` overrides the gpg binary.
   `MAIL_CRYPTO_TIMEOUT_MS` (default `30000`) bounds every helper subprocess.
   Decryption failures are per-message metadata (`crypto` block), never tool
   errors; decrypted content is never logged and cached in memory only
-  (TTL/entry-capped). Linux S/MIME backend (openssl/gpgsm) is the follow-up
-  step before any upstream PR.
+  (TTL/entry-capped). Platform parity (macOS + Linux) is complete for the
+  read path and signing; upstream PR follows after the Linux live run.
 
 ## Quick Pre-Commit Checklist
 

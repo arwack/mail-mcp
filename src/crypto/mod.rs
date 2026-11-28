@@ -37,7 +37,7 @@ use crate::mime;
 
 use backend::DecryptBackend;
 use detect::Detected;
-use subprocess::{GpgBackend, KeychainPassRef, SecurityCmsBackend};
+use subprocess::{GpgBackend, KeychainPassRef, OpenSslSmimeBackend, SecurityCmsBackend};
 
 /// Human-readable failure reason from a backend error, using the coarse
 /// classification for the timeout case (process failures already carry
@@ -75,6 +75,14 @@ pub struct AccountCryptoConfig {
     /// Pinned signer certificate (`MAIL_SMIME_<ID>_SIGNER_SKID`,
     /// `security find-identity` hash); unset = auto-selection by From
     pub signer_skid: Option<String>,
+    /// Path to file-based key material (`MAIL_SMIME_<ID>_KEY`): PKCS#12
+    /// or PEM with private key and certificate. Selects the openssl file
+    /// backend for the account (any platform); without it the platform
+    /// keychain backend applies (macOS).
+    pub smime_key: Option<std::path::PathBuf>,
+    /// Passphrase for the key file (`MAIL_SMIME_<ID>_PASS`; env-only,
+    /// never logged, never in subprocess argv)
+    pub smime_pass: Option<SecretString>,
     /// PGP passphrase from `MAIL_PGP_<ID>_PASS` (env)
     pub pgp_pass: Option<SecretString>,
     /// macOS keychain service holding the PGP passphrase
@@ -141,6 +149,10 @@ impl CryptoConfig {
             )?;
             account.signer_skid =
                 setting_value(settings, &format!("{prefix}SIGNER_SKID")).map(str::to_owned);
+            account.smime_key =
+                setting_value(settings, &format!("{prefix}KEY")).map(std::path::PathBuf::from);
+            account.smime_pass = setting_value(settings, &format!("{prefix}PASS"))
+                .map(|v| SecretString::new(v.to_owned().into()));
         }
 
         for segment in segments_with_suffix(settings, "MAIL_PGP_", "ENABLED") {
@@ -416,7 +428,10 @@ const CACHE_MAX_ENTRIES: usize = 16;
 /// (see [`CryptoService::opt_new`]).
 pub struct CryptoService {
     accounts: BTreeMap<String, AccountCryptoConfig>,
-    smime_backend: Arc<SecurityCmsBackend>,
+    /// Per-account S/MIME backends: the openssl file backend when key
+    /// material is configured (`MAIL_SMIME_<ID>_KEY`), the platform
+    /// keychain backend otherwise.
+    smime_backends: HashMap<String, Arc<dyn DecryptBackend>>,
     pgp_backends: HashMap<String, Arc<GpgBackend>>,
     timeout: Duration,
     cache: Mutex<HashMap<String, CacheEntry>>,
@@ -426,6 +441,17 @@ pub struct CryptoService {
 impl CryptoService {
     /// Build the service from crypto config.
     pub fn new(config: &CryptoConfig) -> Self {
+        let mut smime_backends = HashMap::new();
+        for (account_id, account) in &config.accounts {
+            let backend: Arc<dyn DecryptBackend> = match &account.smime_key {
+                Some(key_path) => Arc::new(OpenSslSmimeBackend::new(
+                    key_path.clone(),
+                    account.smime_pass.clone(),
+                )),
+                None => Arc::new(SecurityCmsBackend),
+            };
+            smime_backends.insert(account_id.clone(), backend);
+        }
         let mut pgp_backends = HashMap::new();
         for (account_id, account) in &config.accounts {
             if !account.pgp_enabled {
@@ -450,12 +476,23 @@ impl CryptoService {
         }
         Self {
             accounts: config.accounts.clone(),
-            smime_backend: Arc::new(SecurityCmsBackend),
+            smime_backends,
             pgp_backends,
             timeout: Duration::from_millis(config.timeout_ms.max(1)),
             cache: Mutex::new(HashMap::new()),
             signer_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The S/MIME backend for an account: the openssl file backend when
+    /// key material is configured (`MAIL_SMIME_<ID>_KEY`), the platform
+    /// keychain backend otherwise (unknown accounts get the keychain
+    /// backend, which reports its capability clearly).
+    fn smime_backend_for(&self, account_id: &str) -> Arc<dyn DecryptBackend> {
+        self.smime_backends
+            .get(account_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(SecurityCmsBackend))
     }
 
     /// `Some` only when at least one account opted in; `None` keeps the
@@ -464,11 +501,16 @@ impl CryptoService {
         if !config.has_enabled_account() {
             return None;
         }
-        if !Self::signing_backend_available() && config.accounts.values().any(|a| a.sign_default) {
+        if config
+            .accounts
+            .values()
+            .any(|a| a.sign_default && !Self::signing_backend_available(a))
+        {
             tracing::warn!(
-                "MAIL_SMIME_<ID>_SIGN_DEFAULT is set but this platform has \
-                 no S/MIME signing backend yet — default signing is downgraded \
-                 to unsigned (explicit smime_sign: true still fails closed)"
+                "MAIL_SMIME_<ID>_SIGN_DEFAULT is set for an account without an \
+                 S/MIME signing backend (no MAIL_SMIME_<ID>_KEY and no platform \
+                 keychain) — default signing downgrades to unsigned for it \
+                 (explicit smime_sign: true still fails closed)"
             );
         }
         Some(Arc::new(Self::new(config)))
@@ -485,14 +527,15 @@ impl CryptoService {
     /// (explicit request wins over the account's
     /// `MAIL_SMIME_<ID>_SIGN_DEFAULT`). Cheap probe for the send path so
     /// the unsigned flow stays completely untouched.
-    /// Whether this platform has an S/MIME signing backend (step 1:
-    /// macOS keychain only). Config-driven DEFAULT signing downgrades to
-    /// unsigned on platforms without a backend (Linux until its backend
-    /// exists) — sending must not break there. An EXPLICIT `smime_sign:
-    /// true` still enters the signing path and fails closed with a clear
-    /// message.
-    fn signing_backend_available() -> bool {
-        cfg!(target_os = "macos")
+    /// Whether an account has an S/MIME signing backend: the platform
+    /// keychain (macOS) or configured key material
+    /// (`MAIL_SMIME_<ID>_KEY`, any platform — the step-1.5 openssl file
+    /// backend). Config-driven DEFAULT signing downgrades to unsigned for
+    /// accounts without a backend — sending must not break there. An
+    /// EXPLICIT `smime_sign: true` still enters the signing path and
+    /// fails closed with a clear message.
+    fn signing_backend_available(account: &AccountCryptoConfig) -> bool {
+        cfg!(target_os = "macos") || account.smime_key.is_some()
     }
 
     /// Resolve the effective sign decision: explicit requests are honored
@@ -510,7 +553,7 @@ impl CryptoService {
             Some(account) => Self::effective_sign(
                 requested.unwrap_or(account.sign_default),
                 requested.is_some(),
-                Self::signing_backend_available(),
+                Self::signing_backend_available(account),
             ),
             // Unknown to crypto config: only an explicit request enters the
             // signing path (which then fails closed with a clear message).
@@ -557,7 +600,7 @@ impl CryptoService {
             }
             detect::CryptoKind::SmimeEnveloped
             | detect::CryptoKind::SmimeSigned
-            | detect::CryptoKind::SmimeClearSigned => self.smime_backend.clone(),
+            | detect::CryptoKind::SmimeClearSigned => self.smime_backend_for(account_id),
             detect::CryptoKind::PgpMime | detect::CryptoKind::PgpInline if !account.pgp_enabled => {
                 return Some(Resolution {
                     block: CryptoBlock::failure(
@@ -649,7 +692,7 @@ impl CryptoService {
             match inner_detected.kind {
                 detect::CryptoKind::SmimeSigned => {
                     match self
-                        .smime_backend
+                        .smime_backend_for(account_id)
                         .smime_signed_content(&inner_detected.payload, self.timeout)
                         .await
                     {
@@ -776,10 +819,11 @@ impl CryptoService {
             )));
         }
         // Platform capability downgrade: config-driven default signing
-        // silently downgrades to unsigned on platforms without a signing
-        // backend (Linux until phase 1.5) — sending must not break.
-        // EXPLICIT `smime_sign: true` requests still fail closed below.
-        if requested.is_none() && !Self::signing_backend_available() {
+        // silently downgrades to unsigned for accounts without a signing
+        // backend (no keychain, no MAIL_SMIME_<ID>_KEY) — sending must
+        // not break. EXPLICIT `smime_sign: true` requests still fail
+        // closed below.
+        if requested.is_none() && !Self::signing_backend_available(account) {
             return Ok(None);
         }
 
@@ -789,7 +833,7 @@ impl CryptoService {
             Some(identity) => identity,
             None => {
                 let identity = self
-                    .smime_backend
+                    .smime_backend_for(account_id)
                     .smime_select_signer(from_email, account.signer_skid.as_deref(), self.timeout)
                     .await
                     .map_err(|error| {
@@ -820,7 +864,7 @@ impl CryptoService {
         entity.extend_from_slice(&parts.body);
 
         let der = self
-            .smime_backend
+            .smime_backend_for(account_id)
             .smime_sign(&entity, &identity, self.timeout)
             .await
             .map_err(|error| {
@@ -1220,12 +1264,21 @@ dGVzdA=="
             ("MAIL_SMIME_WORK_SIGN", "true"),
             ("MAIL_SMIME_WORK_SIGN_DEFAULT", "true"),
             ("MAIL_SMIME_WORK_SIGNER_SKID", "ABC123"),
+            ("MAIL_SMIME_WORK_KEY", "/tmp/work.p12"),
+            ("MAIL_SMIME_WORK_PASS", "secret-pass"),
         ]))
         .unwrap();
         let account = &config.accounts["work"];
         assert!(account.sign_enabled);
         assert!(account.sign_default);
         assert_eq!(account.signer_skid.as_deref(), Some("ABC123"));
+        // File-based key material selects the openssl backend on any
+        // platform (step 1.5); the passphrase stays opaque.
+        assert_eq!(
+            account.smime_key.as_deref(),
+            Some(std::path::Path::new("/tmp/work.p12"))
+        );
+        assert!(account.smime_pass.is_some());
         // No phantom segments from the scanner (the historical
         // `..._SIGN_ENABLED` collision class): exactly one account.
         assert_eq!(config.accounts.len(), 1);
@@ -1254,6 +1307,17 @@ dGVzdA=="
         assert!(!CryptoService::effective_sign(true, false, false)); // default, no backend
         assert!(CryptoService::effective_sign(true, true, false)); // explicit, no backend
         assert!(!CryptoService::effective_sign(false, true, true)); // explicit off
+
+        // A configured key file IS a signing backend on every platform:
+        // default signing stays active even without a keychain.
+        let with_key = CryptoConfig::load(&settings(&[
+            ("MAIL_SMIME_WORK_SIGN", "true"),
+            ("MAIL_SMIME_WORK_SIGN_DEFAULT", "true"),
+            ("MAIL_SMIME_WORK_KEY", "/tmp/work.p12"),
+        ]))
+        .unwrap();
+        let service = CryptoService::opt_new(&with_key).expect("service");
+        assert!(service.sign_decision("work", None));
     }
 
     #[test]

@@ -475,6 +475,8 @@ Optional S/MIME + PGP read path (per account; all default off — see
 - `MAIL_SMIME_<ACCOUNT>_SIGN` (default `false`): S/MIME signing capability for the SMTP send tools (`smtp_send_message`/`smtp_reply_message`/`smtp_forward_message` gain the optional `smime_sign` parameter)
 - `MAIL_SMIME_<ACCOUNT>_SIGN_DEFAULT` (default `false`): sign outgoing mail automatically when the agent does not pass `smime_sign`
 - `MAIL_SMIME_<ACCOUNT>_SIGNER_SKID` (optional): pin the signer certificate by subject key ID (`security find-certificate -Z` value); unset = auto-selection (certificate matching the From address with a private key, not expired, latest expiration wins). **Fail-closed:** a requested-but-impossible signature aborts the send — never a silent unsigned fallback.
+- `MAIL_SMIME_<ACCOUNT>_KEY` (optional): path to file-based key material — a PKCS#12 bundle or a PEM file containing private key and certificate. Selects the `openssl smime` file backend for the account on any platform (the platform parity backend for Linux/Windows; accounts without it keep the macOS keychain backend). The PKCS#12 is unlocked once per process, the extracted key/cert PEM cached in memory; every helper invocation writes them to 0600 temp files (openssl needs paths).
+- `MAIL_SMIME_<ACCOUNT>_PASS` (optional): passphrase for the key file (env-only; fed to the openssl child via its environment for `-passin env:...` — never in argv, never logged).
 - `MAIL_PGP_<ACCOUNT>_ENABLED` (default `false`): same for PGP/MIME and inline PGP, via `gpg`
 - `MAIL_PGP_<ACCOUNT>_PASS` (optional): PGP key passphrase from the environment
 - `MAIL_PGP_<ACCOUNT>_PASS_KEYCHAIN_SERVICE` (optional, macOS): keychain item holding the passphrase (lookup via `security find-generic-password -w -s <service>`); `MAIL_PGP_<ACCOUNT>_PASS` wins when both are set
@@ -544,10 +546,11 @@ optional `smime_sign` parameter:
 - **Signer selection** (Apple-Mail semantics): the certificate must match
   the From address and have a private key. `MAIL_SMIME_<ACCOUNT>_
   SIGNER_SKID` pins a specific certificate (the subject key ID as shown
-  by `security find-certificate -Z`); when unset, the backend
-  auto-selects among the matching identities preferring not-expired with
-  the latest expiration. A pinned-but-unknown SKID, a missing identity or
-  an all-expired set aborts the send with an actionable message.
+  by `security find-certificate -Z`; the file backend normalizes case,
+  colons and `0x` prefixes); when unset, the backend auto-selects among
+  the matching identities preferring not-expired with the latest
+  expiration. A pinned-but-unknown SKID, a missing identity or an
+  all-expired set aborts the send with an actionable message.
 - **Fail-closed:** signing never degrades to plaintext. Signing failures
   (identity, keychain, helper) return a tool error before anything is
   sent. The unsigned flow stays byte-identical to a build without the
@@ -555,19 +558,24 @@ optional `smime_sign` parameter:
 - Signing applies to `smtp_send_message`, `smtp_reply_message` and
   `smtp_forward_message` (EWS/Graph send paths and draft_send are not
   covered yet).
-- **Platform note:** the signing backend is macOS-only for now.
-  Config-driven default signing (`SIGN_DEFAULT`) downgrades to unsigned on
-  platforms without a backend (Linux — sending never breaks there; a
-  one-time warning is logged at startup). An explicit `smime_sign: true`
-  still fails closed with a clear message on those platforms.
+- **Platform note:** the signing backend is the macOS keychain, or — on
+  any platform — the file backend when key material is configured
+  (`MAIL_SMIME_<ACCOUNT>_KEY`). Config-driven default signing
+  (`SIGN_DEFAULT`) downgrades to unsigned only for accounts without a
+  backend (sending never breaks; a one-time warning is logged at
+  startup). An explicit `smime_sign: true` still fails closed with a
+  clear message for such accounts.
 
-Platform backends (step 1): S/MIME uses `/usr/bin/security cms -D` (macOS;
-the private key never leaves the login keychain). PGP uses `gpg` with the
-passphrase fed on stdin (fd 0) — from `MAIL_PGP_<ACCOUNT>_PASS` or the
-macOS keychain. On platforms without a backend, detected structures get a
-`crypto` block with a clear `failure_reason`. Decrypted content is never
-logged; successful decryptions are cached in memory (bounded) so a body
-read plus attachment downloads decrypt once.
+Platform backends: S/MIME uses `/usr/bin/security cms -D` (macOS; the
+private key never leaves the login keychain) or `openssl smime` on
+file-based key material (`MAIL_SMIME_<ACCOUNT>_KEY`, any platform —
+step 1.5 platform parity; the passphrase rides the child environment,
+never argv). PGP uses `gpg` with the passphrase fed on stdin (fd 0) —
+from `MAIL_PGP_<ACCOUNT>_PASS` or the macOS keychain. On platforms
+without a backend, detected structures get a `crypto` block with a
+clear `failure_reason`. Decrypted content is never logged; successful
+decryptions are cached in memory (bounded) so a body read plus
+attachment downloads decrypt once.
 
 ## Implementation Notes for Next Artifact
 
