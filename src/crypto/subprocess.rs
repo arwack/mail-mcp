@@ -1,6 +1,6 @@
 //! Subprocess-based decryption backends (step 1).
 //!
-//! Two implementations of [`super::backend::DecryptBackend`]:
+//! Three implementations of [`super::backend::DecryptBackend`]:
 //!
 //! - [`SecurityCmsBackend`] — S/MIME via `/usr/bin/security cms -D`
 //!   (macOS only). The private key never leaves the login keychain: the
@@ -8,12 +8,20 @@
 //!   input = decoded part body (raw CMS DER bytes) via a 0600 temp file;
 //!   content arrives on stdout (binary-safe); diagnostics on stderr; clean
 //!   exit codes.
+//! - [`OpenSslSmimeBackend`] — S/MIME via `openssl smime` on file-based key
+//!   material (`MAIL_SMIME_<ID>_KEY`, passphrase `MAIL_SMIME_<ID>_PASS` via
+//!   the child environment — never argv). The step-1.5 platform-parity
+//!   backend for systems without a keychain (Linux/Windows); on macOS the
+//!   keychain backend stays the default unless a key file is configured.
+//!   PKCS#12 files are unlocked once (`openssl pkcs12`) and the extracted
+//!   key/cert PEM cached in memory; every invocation writes them to 0600
+//!   temp files (openssl needs paths).
 //! - [`GpgBackend`] — PGP via `gpg` (works on every platform where gpg is
 //!   installed). The passphrase is fed on stdin (fd 0) — never on the command
 //!   line, where `ps` could observe it. Contract (verified): content on
 //!   stdout, status/diagnostics on stderr, `--batch` never prompts.
 //!
-//! Both backends are strictly timeout-bounded and kill their child process
+//! All backends are strictly timeout-bounded and kill their child process
 //! when the caller is dropped (cancellation-safe). A later native-Rust
 //! backend replaces them behind the same trait without touching callers.
 
@@ -44,10 +52,10 @@ impl SecurityCmsBackend {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (der, timeout);
-            return Err(CryptoStepError::new(
+            Err(CryptoStepError::new(
                 CryptoErrorKind::Unsupported,
                 "S/MIME decryption requires macOS (security cms); no backend for this platform",
-            ));
+            ))
         }
 
         #[cfg(target_os = "macos")]
@@ -84,6 +92,9 @@ fn openssl_bin() -> PathBuf {
 
 /// Parse `security find-identity -v` output: lines like
 /// `  1) 6222492185D7143D71EABEB7B69F18CC0EF18FF4 "Arno Wacker"`.
+// macOS-keychain selection helper: consumed only by the cfg(macos)
+// signer path, but its parsing logic is tested cross-platform.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_identity_listing(output: &[u8]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(output);
     text.lines()
@@ -99,6 +110,8 @@ fn parse_identity_listing(output: &[u8]) -> Vec<(String, String)> {
 
 /// One certificate from `security find-certificate -a -Z -e <email>`: the
 /// SHA-1 hash of the cert, its label, and its subject key ID (SKID).
+// macOS-keychain selection helper (see `parse_identity_listing`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct KeychainCert {
     sha1: String,
@@ -108,6 +121,8 @@ struct KeychainCert {
 /// Parse `security find-certificate -a -Z -e <email>` blocks: each entry
 /// has a `SHA-1 hash:` line, a `"labl"<blob>="..."` line and a
 /// `"skid"<blob>=0x...` line.
+// macOS-keychain selection helper (see `parse_identity_listing`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_keychain_certificate_listing(output: &[u8]) -> Vec<KeychainCert> {
     let text = String::from_utf8_lossy(output);
     let mut certs = Vec::new();
@@ -136,6 +151,8 @@ fn parse_keychain_certificate_listing(output: &[u8]) -> Vec<KeychainCert> {
 
 /// Certificate info parsed from `openssl x509 -noout -fingerprint -sha1
 /// -enddate -email` output.
+// macOS-keychain selection helper (see `parse_identity_listing`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct CertInfo {
     /// SHA-1 fingerprint, upper-case hex without colons (matches the
@@ -147,6 +164,8 @@ struct CertInfo {
     emails: Vec<String>,
 }
 
+// macOS-keychain selection helper (see `parse_identity_listing`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_cert_info(output: &[u8]) -> Option<CertInfo> {
     let text = String::from_utf8_lossy(output);
     let mut fingerprint = None;
@@ -200,6 +219,8 @@ fn parse_not_after(value: &str) -> Option<i64> {
 /// among equally valid ones the latest `notAfter` wins. Expired candidates
 /// only surface when nothing else exists (reported as an error by the
 /// caller — never silently used).
+// macOS-keychain selection helper (see `parse_identity_listing`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn rank_signer_candidates(
     candidates: &[(String, String, Option<String>)], // (key_id, cn, not_after)
     now_epoch: i64,
@@ -406,7 +427,528 @@ impl DecryptBackend for SecurityCmsBackend {
     }
 }
 
+/// Child-environment variable carrying the key-file passphrase to
+/// openssl (`-passin env:...`). The value never appears in argv, where
+/// `ps` could observe it, and is never logged.
+const OPENSSL_PASS_ENV: &str = "MAIL_SMIME_KEY_FILE_PASS";
+
+/// Unlocked key material for one account, extracted once per process
+/// (a `pkcs12` unlock costs a subprocess run).
+struct SmimeKeyMaterial {
+    /// Private key PEM block (the first `*PRIVATE KEY` block)
+    key_pem: Vec<u8>,
+    /// Entity certificate PEM block
+    cert_pem: Vec<u8>,
+    /// Additional certificates from the file, passed to `-certfile`
+    /// when signing so recipients can build the chain.
+    chain_pem: Vec<u8>,
+    /// Certificate facts used for signer selection and reporting
+    info: SmimeSignerInfo,
+}
+
+/// Certificate facts parsed once during extraction.
+struct SmimeSignerInfo {
+    /// Common name from the certificate subject
+    cn: String,
+    /// Email addresses (subject + subjectAltName), lower-cased
+    emails: Vec<String>,
+    /// `notAfter` as printed by openssl
+    not_after: Option<String>,
+    /// Subject key ID (bare upper-case hex); SHA-1 fingerprint fallback
+    /// when the certificate carries no SKID extension
+    key_id: String,
+}
+
+/// File-based S/MIME backend (`MAIL_SMIME_<ID>_KEY`): the key material
+/// lives in a PKCS#12 or PEM file, its passphrase in
+/// `MAIL_SMIME_<ID>_PASS` (env-only). This is the platform-parity
+/// backend for systems without a keychain (Linux/Windows); accounts on
+/// macOS keep the keychain backend unless a key file is configured.
+///
+/// Contract: the PKCS#12 is unlocked once via `openssl pkcs12` and the
+/// extracted key/cert PEM cached in memory; every helper invocation
+/// writes them to 0600 temp files (tmpfs where available, deleted on
+/// drop) because openssl needs file paths. Decryption and signing run
+/// through the `openssl smime` app — the same binary the cross-platform
+/// signature verification already uses.
+pub struct OpenSslSmimeBackend {
+    key_path: PathBuf,
+    /// Passphrase configured (`MAIL_SMIME_<ID>_PASS`)
+    have_pass: bool,
+    /// Child environment carrying the passphrase for `-passin env:...`
+    extra_env: Vec<(String, String)>,
+    /// Unlocked key material (extraction is paid once per process)
+    material: std::sync::Mutex<Option<std::sync::Arc<SmimeKeyMaterial>>>,
+}
+
+impl OpenSslSmimeBackend {
+    /// Build the backend from per-account settings. `pass` unlocks the
+    /// PKCS#12/encrypted-PEM key file; it rides the child environment
+    /// of every openssl invocation (`-passin env:...`), never argv.
+    pub fn new(key_path: PathBuf, pass: Option<SecretString>) -> Self {
+        let (have_pass, extra_env) = match pass.as_ref() {
+            Some(pass) => (
+                true,
+                vec![(OPENSSL_PASS_ENV.to_owned(), pass.expose_secret().to_owned())],
+            ),
+            None => (false, Vec::new()),
+        };
+        Self {
+            key_path,
+            have_pass,
+            extra_env,
+            material: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Appends the `-passin env:...` pair when a passphrase is
+    /// configured.
+    fn push_passin(&self, args: &mut Vec<String>) {
+        if self.have_pass {
+            args.push("-passin".to_owned());
+            args.push(format!("env:{OPENSSL_PASS_ENV}"));
+        }
+    }
+
+    /// The unlocked key material: PKCS#12 files are converted once via
+    /// `openssl pkcs12` (cached in memory); PEM files are split into
+    /// their key/cert blocks directly.
+    async fn material(
+        &self,
+        timeout: Duration,
+    ) -> Result<std::sync::Arc<SmimeKeyMaterial>, CryptoStepError> {
+        if let Some(cached) = self.material.lock().ok().and_then(|guard| guard.clone()) {
+            return Ok(cached);
+        }
+
+        let bytes = tokio::fs::read(&self.key_path).await.map_err(|e| {
+            CryptoStepError::new(
+                CryptoErrorKind::NotFound,
+                format!(
+                    "cannot read MAIL_SMIME_<ID>_KEY file {}: {e}",
+                    self.key_path.display()
+                ),
+            )
+        })?;
+        // PEM files start with their label; everything else is treated
+        // as PKCS#12 (DER).
+        let pem: Vec<u8> = if bytes.starts_with(b"-----BEGIN") {
+            bytes
+        } else {
+            let mut args = vec![
+                "pkcs12".to_owned(),
+                "-in".to_owned(),
+                self.key_path.display().to_string(),
+                "-nodes".to_owned(),
+            ];
+            self.push_passin(&mut args);
+            let out = run_helper(&openssl_bin(), &args, None, &self.extra_env, timeout).await?;
+            if !out.status.success() {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(CryptoStepError::new(
+                    CryptoErrorKind::ProcessFailed,
+                    format!(
+                        "pkcs12 unlock failed (wrong passphrase or unreadable key file): {reason}"
+                    ),
+                ));
+            }
+            out.stdout
+        };
+
+        let blocks = split_pem_labeled_blocks(&pem);
+        let key_pem = blocks
+            .iter()
+            .find(|(label, _)| label.ends_with("PRIVATE KEY"))
+            .map(|(_, block)| block.clone())
+            .ok_or_else(|| {
+                CryptoStepError::new(
+                    CryptoErrorKind::NotFound,
+                    format!(
+                        "no private key found in {} — the file must be PKCS#12 or PEM with key and certificate",
+                        self.key_path.display()
+                    ),
+                )
+            })?;
+        let mut cert_blocks = blocks
+            .iter()
+            .filter(|(label, _)| label == "CERTIFICATE")
+            .map(|(_, block)| block.clone());
+        let cert_pem = cert_blocks.next().ok_or_else(|| {
+            CryptoStepError::new(
+                CryptoErrorKind::NotFound,
+                format!(
+                    "no certificate found in {} — the file must be PKCS#12 or PEM with key and certificate",
+                    self.key_path.display()
+                ),
+            )
+        })?;
+        let chain_pem: Vec<u8> = cert_blocks.flatten().collect();
+
+        // Certificate facts (one openssl x509 run per extraction).
+        let info_args = vec![
+            "x509".to_owned(),
+            "-noout".to_owned(),
+            "-subject".to_owned(),
+            "-nameopt".to_owned(),
+            "sep_multiline".to_owned(),
+            "-fingerprint".to_owned(),
+            "-sha1".to_owned(),
+            "-enddate".to_owned(),
+            "-email".to_owned(),
+        ];
+        let info_out = run_helper(
+            &openssl_bin(),
+            &info_args,
+            Some(cert_pem.clone()),
+            &[],
+            timeout,
+        )
+        .await?;
+        if !info_out.status.success() {
+            let reason = String::from_utf8_lossy(&info_out.stderr).trim().to_owned();
+            return Err(CryptoStepError::new(
+                CryptoErrorKind::ProcessFailed,
+                format!("cannot parse certificate in key file: {reason}"),
+            ));
+        }
+        let (cn, emails, not_after, fingerprint) =
+            parse_cert_facts(&info_out.stdout).ok_or_else(|| {
+                CryptoStepError::new(
+                    CryptoErrorKind::ProcessFailed,
+                    "cannot parse certificate facts from openssl x509 output",
+                )
+            })?;
+
+        // Subject key ID (the SIGNER_SKID pin value); the fingerprint is
+        // the fallback for certificates without the extension.
+        let skid_args = vec![
+            "x509".to_owned(),
+            "-noout".to_owned(),
+            "-ext".to_owned(),
+            "subjectKeyIdentifier".to_owned(),
+        ];
+        let skid_out = run_helper(
+            &openssl_bin(),
+            &skid_args,
+            Some(cert_pem.clone()),
+            &[],
+            timeout,
+        )
+        .await?;
+        let key_id =
+            parse_subject_key_id(&skid_out.stdout).unwrap_or_else(|| normalize_hex(&fingerprint));
+
+        let material = std::sync::Arc::new(SmimeKeyMaterial {
+            key_pem,
+            cert_pem,
+            chain_pem,
+            info: SmimeSignerInfo {
+                cn,
+                emails,
+                not_after,
+                key_id,
+            },
+        });
+        if let Ok(mut guard) = self.material.lock() {
+            *guard = Some(material.clone());
+        }
+        Ok(material)
+    }
+}
+
+/// Split a PEM stream into labeled blocks — `(label, block)` pairs with
+/// the `-----BEGIN/END-----` frame lines kept (openssl accepts them
+/// directly on stdin). Non-PEM noise between blocks (e.g. PKCS#12
+/// "Bag Attributes" headers) is skipped.
+fn split_pem_labeled_blocks(pem: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let text = String::from_utf8_lossy(pem);
+    let mut blocks = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("-----BEGIN ")
+            && let Some(label) = rest.strip_suffix("-----")
+        {
+            current = Some((label.trim().to_owned(), String::new()));
+        }
+        if let Some((label, buf)) = current.as_mut() {
+            buf.push_str(line);
+            buf.push('\n');
+            if line.trim().starts_with("-----END ") {
+                blocks.push((label.clone(), std::mem::take(buf).clone().into_bytes()));
+                current = None;
+            }
+        }
+    }
+    blocks
+}
+
+/// Parse `openssl x509 -noout -subject -nameopt sep_multiline
+/// -fingerprint -sha1 -enddate -email` output into
+/// `(cn, emails, not_after, fingerprint)`.
+fn parse_cert_facts(output: &[u8]) -> Option<(String, Vec<String>, Option<String>, String)> {
+    let text = String::from_utf8_lossy(output);
+    let mut cn = None;
+    let mut emails = Vec::new();
+    let mut not_after = None;
+    let mut fingerprint = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("CN=") {
+            cn = Some(rest.to_owned());
+        }
+        if let Some(idx) = line.find("Fingerprint=") {
+            fingerprint = Some(
+                line[idx + "Fingerprint=".len()..]
+                    .replace(':', "")
+                    .to_ascii_uppercase(),
+            );
+        }
+        if let Some(rest) = line.strip_prefix("notAfter=") {
+            not_after = Some(rest.to_owned());
+        }
+        if line.contains('@') && !line.contains("Fingerprint") && !line.contains(' ') {
+            emails.push(line.to_ascii_lowercase());
+        }
+    }
+    Some((cn?, emails, not_after, fingerprint?))
+}
+
+/// Parse the subject key ID from `openssl x509 -noout -ext
+/// subjectKeyIdentifier` output (colon-separated hex after the
+/// `X509v3 Subject Key Identifier:` header).
+fn parse_subject_key_id(output: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(output);
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.contains(':'))
+        .or_else(|| text.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map(normalize_hex)
+        .filter(|hex| !hex.is_empty())
+}
+
+/// Normalize a hex value (SKID, pin, fingerprint) for comparison:
+/// strip an optional `0x` prefix, drop separators, upper-case.
+fn normalize_hex(value: &str) -> String {
+    let lower = value.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("0x").unwrap_or(&lower);
+    stripped
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+impl DecryptBackend for OpenSslSmimeBackend {
+    fn smime_enveloped<'a>(
+        &'a self,
+        der: &'a [u8],
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<DecryptOutcome, CryptoStepError>> {
+        Box::pin(async move {
+            let material = self.material(timeout).await?;
+            let input = write_temp_file(der).await?;
+            let key = write_temp_file(&material.key_pem).await?;
+            let recip = write_temp_file(&material.cert_pem).await?;
+            let mut args = vec![
+                "smime".to_owned(),
+                "-decrypt".to_owned(),
+                // The detected payload is raw CMS DER (decoded from the
+                // mail's base64), not a MIME-wrapped S/MIME entity —
+                // `smime -decrypt` would try to parse a content type and
+                // fail ("no content type") without this.
+                "-inform".to_owned(),
+                "DER".to_owned(),
+                "-in".to_owned(),
+                input.path().display().to_string(),
+                "-inkey".to_owned(),
+                key.path().display().to_string(),
+                "-recip".to_owned(),
+                recip.path().display().to_string(),
+            ];
+            self.push_passin(&mut args);
+            let out = run_helper(&openssl_bin(), &args, None, &self.extra_env, timeout).await?;
+            if out.status.success() {
+                return Ok(DecryptOutcome {
+                    content: out.stdout,
+                    signature: None,
+                });
+            }
+            let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(CryptoStepError::new(
+                CryptoErrorKind::ProcessFailed,
+                format!("openssl decrypt failed: {reason}"),
+            ))
+        })
+    }
+
+    fn smime_signed_content<'a>(
+        &'a self,
+        der: &'a [u8],
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<DecryptOutcome, CryptoStepError>> {
+        Box::pin(async move {
+            // Opaque signed-data extraction is the cross-platform openssl
+            // path; this backend has no `security cms -D` fallback for a
+            // failing digest (the failure stays fail-open at the
+            // orchestration layer with the classified reason).
+            match signed_content_openssl(der, timeout).await {
+                Ok(outcome) => Ok(outcome),
+                Err((_, _, stderr)) => {
+                    let reason = String::from_utf8_lossy(&stderr).trim().to_owned();
+                    Err(CryptoStepError::new(
+                        CryptoErrorKind::ProcessFailed,
+                        format!("openssl verify failed: {reason}"),
+                    ))
+                }
+            }
+        })
+    }
+
+    fn smime_verify_clear_signed<'a>(
+        &'a self,
+        raw_mime: &'a [u8],
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<SignatureInfo, CryptoStepError>> {
+        Box::pin(async move { verify_clear_signed_openssl(raw_mime, timeout).await })
+    }
+
+    fn smime_select_signer<'a>(
+        &'a self,
+        from_email: &'a str,
+        skid_override: Option<&'a str>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<SignerIdentity, CryptoStepError>> {
+        Box::pin(async move {
+            let material = self.material(timeout).await?;
+            let info = &material.info;
+            let from = from_email.trim().to_ascii_lowercase();
+
+            if let Some(pin) = skid_override
+                && normalize_hex(pin) != normalize_hex(&info.key_id)
+            {
+                return Err(CryptoStepError::new(
+                    CryptoErrorKind::NotFound,
+                    "the pinned signer certificate (MAIL_SMIME_<ID>_SIGNER_SKID) \
+                     does not match the configured key file (MAIL_SMIME_<ID>_KEY)",
+                ));
+            }
+            if !info
+                .emails
+                .iter()
+                .any(|email| email.eq_ignore_ascii_case(&from))
+            {
+                return Err(CryptoStepError::new(
+                    CryptoErrorKind::NotFound,
+                    format!(
+                        "the certificate in MAIL_SMIME_<ID>_KEY ({}) does not \
+                         cover the From address '{from_email}'",
+                        info.emails.join(", ")
+                    ),
+                ));
+            }
+            // Fail-closed when only an expired certificate exists
+            // (mirrors the keychain backend semantics).
+            if let Some(raw) = info.not_after.as_deref()
+                && let Some(ts) = parse_not_after(raw)
+                && ts <= chrono::Utc::now().timestamp()
+            {
+                return Err(CryptoStepError::new(
+                    CryptoErrorKind::NotFound,
+                    format!(
+                        "only an expired certificate is configured for \
+                         '{from_email}' (expired {raw}) — renew it or update \
+                         MAIL_SMIME_<ID>_KEY"
+                    ),
+                ));
+            }
+
+            let expires_at = info
+                .not_after
+                .as_deref()
+                .and_then(parse_not_after)
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|dt| dt.to_rfc3339());
+            Ok(SignerIdentity {
+                key_id: info.key_id.clone(),
+                cn: info.cn.clone(),
+                email: from,
+                expires_at,
+                auto_selected: skid_override.is_none(),
+            })
+        })
+    }
+
+    fn smime_sign<'a>(
+        &'a self,
+        entity: &'a [u8],
+        _signer: &'a SignerIdentity,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<Vec<u8>, CryptoStepError>> {
+        Box::pin(async move {
+            // The identity was selected from THIS backend's key material;
+            // the file is the source of truth (the identity carries the
+            // reported metadata only).
+            let material = self.material(timeout).await?;
+            let input = write_temp_file(entity).await?;
+            let key = write_temp_file(&material.key_pem).await?;
+            let signer = write_temp_file(&material.cert_pem).await?;
+            let chain = if material.chain_pem.is_empty() {
+                None
+            } else {
+                Some(write_temp_file(&material.chain_pem).await?)
+            };
+            let mut args = vec![
+                "smime".to_owned(),
+                "-sign".to_owned(),
+                "-in".to_owned(),
+                input.path().display().to_string(),
+                "-signer".to_owned(),
+                signer.path().display().to_string(),
+                "-inkey".to_owned(),
+                key.path().display().to_string(),
+                "-md".to_owned(),
+                "sha256".to_owned(),
+                "-binary".to_owned(),
+                "-nodetach".to_owned(),
+                "-outform".to_owned(),
+                "DER".to_owned(),
+            ];
+            if let Some(chain) = chain.as_ref() {
+                args.push("-certfile".to_owned());
+                args.push(chain.path().display().to_string());
+            }
+            self.push_passin(&mut args);
+            let out = run_helper(&openssl_bin(), &args, None, &self.extra_env, timeout).await?;
+            if out.status.success() {
+                return Ok(out.stdout);
+            }
+            let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(CryptoStepError::new(
+                CryptoErrorKind::ProcessFailed,
+                format!("openssl sign failed: {reason}"),
+            ))
+        })
+    }
+
+    fn pgp_decrypt<'a>(
+        &'a self,
+        _ciphertext: &'a [u8],
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<DecryptOutcome, CryptoStepError>> {
+        Box::pin(async move {
+            Err(CryptoStepError::new(
+                CryptoErrorKind::Unsupported,
+                "openssl smime backend does not handle PGP",
+            ))
+        })
+    }
+}
+
 /// Reference to a passphrase stored in the macOS keychain.
+// Constructed from config on every platform (the keychain service
+// names sync across machines), but only read by the cfg(macos)
+// passphrase lookup.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct KeychainPassRef {
     /// Keychain item service name (`-s`)
@@ -639,10 +1181,10 @@ async fn read_keychain_password(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (keychain, timeout);
-        return Err(CryptoStepError::new(
+        Err(CryptoStepError::new(
             CryptoErrorKind::Unsupported,
             "PGP passphrase keychain lookup requires macOS (MAIL_PGP_<ID>_PASS_KEYCHAIN_SERVICE)",
-        ));
+        ))
     }
 
     #[cfg(target_os = "macos")]
@@ -1026,6 +1568,8 @@ async fn select_signer_keychain(
 }
 
 /// Split concatenated PEM certificates into individual blocks.
+// macOS-keychain selection helper (see `parse_identity_listing`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn split_pem_blocks(pem: &[u8]) -> Vec<Vec<u8>> {
     let text = String::from_utf8_lossy(pem);
     let mut blocks = Vec::new();
@@ -1408,6 +1952,245 @@ mod openssl_verify_tests {
             outcome.signature.expect("signature info").status,
             SignatureStatus::Verified
         );
+    }
+}
+
+/// End-to-end tests for the file-based openssl backend (cross-platform —
+/// `openssl` is a standard tool on every supported platform, so these run
+/// in CI too). Each test generates a throwaway certificate/key/PKCS#12
+/// with a fixed synthetic passphrase; no real key material is involved.
+#[cfg(test)]
+mod openssl_file_backend_tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use secrecy::SecretString;
+
+    use super::super::OpenSslSmimeBackend;
+    use super::super::SecurityCmsBackend;
+    use super::super::backend::{CryptoErrorKind, DecryptBackend, SignatureStatus};
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    const FIXTURE_PASS: &str = "fixture-pass-4711";
+
+    struct Throwaway {
+        #[allow(dead_code)]
+        dir: tempfile::TempDir,
+        cert: PathBuf,
+        p12: PathBuf,
+        pem: PathBuf,
+    }
+
+    impl Throwaway {
+        fn openssl(args: &[&str]) -> std::process::Output {
+            std::process::Command::new("openssl")
+                .args(args)
+                .output()
+                .expect("openssl spawn")
+        }
+
+        /// Throwaway self-signed certificate with a subject email, a
+        /// PKCS#12 bundle and a combined PEM (key + cert).
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cert = dir.path().join("cert.pem");
+            let key = dir.path().join("key.pem");
+            let p12 = dir.path().join("bundle.p12");
+            let pem = dir.path().join("combined.pem");
+            let out = Self::openssl(&[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "2",
+                "-nodes",
+                "-subj",
+                "/CN=File Backend Fixture/emailAddress=file-backend@example.com",
+            ]);
+            assert!(
+                out.status.success(),
+                "fixture certificate generation failed"
+            );
+
+            let out = Self::openssl(&[
+                "pkcs12",
+                "-export",
+                "-in",
+                cert.to_str().unwrap(),
+                "-inkey",
+                key.to_str().unwrap(),
+                "-out",
+                p12.to_str().unwrap(),
+                "-name",
+                "fixture",
+                "-passout",
+                &format!("pass:{FIXTURE_PASS}"),
+            ]);
+            assert!(out.status.success(), "fixture pkcs12 export failed");
+
+            let key_pem = std::fs::read(&key).unwrap();
+            let cert_pem = std::fs::read(&cert).unwrap();
+            let mut combined = key_pem;
+            combined.extend_from_slice(&cert_pem);
+            std::fs::write(&pem, combined).unwrap();
+
+            Self {
+                dir,
+                cert,
+                p12,
+                pem,
+            }
+        }
+
+        /// Encrypt content for the fixture certificate and return the
+        /// enveloped-data DER.
+        fn encrypt(&self, content: &[u8]) -> Vec<u8> {
+            let body = self.dir.path().join("body.txt");
+            std::fs::write(&body, content).unwrap();
+            let out = Self::openssl(&[
+                "smime",
+                "-encrypt",
+                "-aes256",
+                "-in",
+                body.to_str().unwrap(),
+                "-outform",
+                "DER",
+                self.cert.to_str().unwrap(),
+            ]);
+            assert!(out.status.success(), "fixture encryption failed");
+            out.stdout
+        }
+    }
+
+    fn backend(key: &std::path::Path) -> OpenSslSmimeBackend {
+        OpenSslSmimeBackend::new(
+            key.to_path_buf(),
+            Some(SecretString::new(FIXTURE_PASS.to_owned().into())),
+        )
+    }
+
+    #[tokio::test]
+    async fn decrypts_pkcs12_enveloped_roundtrip() {
+        let fixture = Throwaway::new();
+        let inner = b"Content-Type: text/plain;\r\n\r\ninner fixture body\r\n";
+        let enveloped = fixture.encrypt(inner);
+        let outcome = backend(&fixture.p12)
+            .smime_enveloped(&enveloped, TIMEOUT)
+            .await
+            .expect("decryption must succeed");
+        assert_eq!(outcome.content, inner);
+        assert!(outcome.signature.is_none());
+    }
+
+    #[tokio::test]
+    async fn decrypts_combined_pem_enveloped_roundtrip() {
+        let fixture = Throwaway::new();
+        let enveloped = fixture.encrypt(b"pem fixture body\r\n");
+        let outcome = backend(&fixture.pem)
+            .smime_enveloped(&enveloped, TIMEOUT)
+            .await
+            .expect("decryption must succeed");
+        assert!(outcome.content.windows(4).any(|w| w == b"pem "));
+    }
+
+    #[tokio::test]
+    async fn wrong_passphrase_fails_closed_without_leaking_it() {
+        let fixture = Throwaway::new();
+        let enveloped = fixture.encrypt(b"body\r\n");
+        let backend = OpenSslSmimeBackend::new(
+            fixture.p12.clone(),
+            Some(SecretString::new("wrong-fixture-pass".to_owned().into())),
+        );
+        let error = backend
+            .smime_enveloped(&enveloped, TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, CryptoErrorKind::ProcessFailed);
+        assert!(error.message.contains("pkcs12 unlock failed"));
+        assert!(!error.message.contains(FIXTURE_PASS));
+        assert!(!error.message.contains("wrong-fixture-pass"));
+    }
+
+    #[tokio::test]
+    async fn missing_key_file_is_not_found() {
+        let backend = OpenSslSmimeBackend::new(
+            PathBuf::from("/nonexistent/mail-mcp-fixture.p12"),
+            Some(SecretString::new(FIXTURE_PASS.to_owned().into())),
+        );
+        let error = backend
+            .smime_enveloped(b"not-der", TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, CryptoErrorKind::NotFound);
+        assert!(error.message.contains("cannot read"));
+    }
+
+    #[tokio::test]
+    async fn signs_opaque_and_extracts_via_cross_platform_verifier() {
+        let fixture = Throwaway::new();
+        let entity = b"Content-Type: text/plain;\r\n\r\nsigned fixture body\r\n";
+        let identity = backend(&fixture.p12)
+            .smime_select_signer("file-backend@example.com", None, TIMEOUT)
+            .await
+            .expect("signer selection must succeed");
+        assert!(identity.auto_selected);
+        assert!(!identity.key_id.is_empty());
+        assert_eq!(identity.cn, "File Backend Fixture");
+        assert!(identity.expires_at.is_some());
+
+        let der = backend(&fixture.p12)
+            .smime_sign(entity, &identity, TIMEOUT)
+            .await
+            .expect("signing must succeed");
+        let outcome = SecurityCmsBackend
+            .smime_signed_content(&der, TIMEOUT)
+            .await
+            .expect("signed data must extract and verify");
+        assert_eq!(outcome.content, entity);
+        assert_eq!(
+            outcome.signature.expect("signature info").status,
+            SignatureStatus::Verified
+        );
+    }
+
+    #[tokio::test]
+    async fn select_signer_matches_from_and_skid_pin() {
+        let fixture = Throwaway::new();
+        let backend = backend(&fixture.p12);
+
+        let identity = backend
+            .smime_select_signer("file-backend@example.com", None, TIMEOUT)
+            .await
+            .expect("selection by From must succeed");
+        assert_eq!(identity.email, "file-backend@example.com");
+
+        // SKID pin (the reported key id) is accepted, colons and case
+        // are normalized away.
+        let pinned = backend
+            .smime_select_signer("file-backend@example.com", Some(&identity.key_id), TIMEOUT)
+            .await
+            .expect("pinned selection must succeed");
+        assert!(!pinned.auto_selected);
+
+        // A wrong pin and a non-matching From address fail closed.
+        let error = backend
+            .smime_select_signer("file-backend@example.com", Some("00"), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, CryptoErrorKind::NotFound);
+        assert!(error.message.contains("SIGNER_SKID"));
+
+        let error = backend
+            .smime_select_signer("other@example.com", None, TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, CryptoErrorKind::NotFound);
+        assert!(error.message.contains("does not cover the From address"));
     }
 }
 

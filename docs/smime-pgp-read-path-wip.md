@@ -43,8 +43,8 @@ exactly like `main`.
 | `text/calendar` invitations (28.11.) | ✅ structured `calendar` block (method/summary/dtstart/dtend/location/organizer/uid, folded lines, TZID kept); empty alternative parts no longer block content — live-verified on a previously invisible save-the-date mail |
 | **Cutover (28.11.)** | ✅ `MAIL_SMIME_<ID>_SIGN_DEFAULT=true` on all five accounts (old binaries ignore the keys silently — safe until each machine updates) |
 | Platform capability downgrade (28.11.) | ✅ default-signing downgrades to unsigned on platforms without a signer backend (Linux until 1.5) — sending never breaks; explicit `smime_sign: true` still fails closed; one-time startup warning |
+| **Linux backend (step 1.5, 28.11.)** — `OpenSslSmimeBackend`: enveloped decrypt + signer selection + opaque SHA-256 signing via `openssl smime` on file-based key material (`MAIL_SMIME_<ID>_KEY` PKCS#12/PEM + `MAIL_SMIME_<ID>_PASS`, passphrase via child env, never argv; p12 unlocked once, cached in memory; 0600 temp files per invocation) | ✅ implemented + fixture-tested cross-platform (decrypt roundtrip p12+PEM, wrong-pass fail-closed, sign→extract→verify roundtrip, SKID pin, From match); live-verification on Nova pending |
 | Outgoing S/MIME encryption (phase 2b: enveloped-data, recipient certs, Lektion 1+2 tests) | ⬜ next |
-| Linux backend: enveloped decrypt via `openssl smime -decrypt` (PEM key files) | ⬜ deferred until Nova is ready (openssl verify paths are already cross-platform) |
 | Upstream design issue / PR | ⬜ only after macOS + Linux both work |
 
 Signature-verification semantics: `verified: true` means the **signature
@@ -69,7 +69,12 @@ operational verification error, reported via `failure_reason`).
 - Env vars: `MAIL_SMIME_<ID>_ENABLED`, `MAIL_PGP_<ID>_ENABLED`,
   `MAIL_PGP_<ID>_PASS` / `MAIL_PGP_<ID>_PASS_KEYCHAIN_SERVICE` /
   `_PASS_KEYCHAIN_ACCOUNT`, `MAIL_PGP_<ID>_GPG_BIN`,
-  `MAIL_CRYPTO_TIMEOUT_MS` (default 30 000).
+  `MAIL_CRYPTO_TIMEOUT_MS` (default 30 000). Step 1.5 adds the
+  file-based S/MIME backend: `MAIL_SMIME_<ID>_KEY` (PKCS#12 or PEM with
+  key + certificate — selects the `openssl smime` backend for the
+  account on any platform) and `MAIL_SMIME_<ID>_PASS` (env-only
+  passphrase; injected into the openssl child environment, referenced
+  via `-passin env:...`, never argv/log).
 
 ## Verification log (keep appending)
 
@@ -94,6 +99,14 @@ operational verification error, reported via `failure_reason`).
   over the whole raw message (byte reconstruction of the signed part is
   the classic trailing-CRLF pitfall — canonical openssl-signed fixture
   mails verify; tampered ones report `verified: false`).
+- 28.11. (Nova/Linux): step 1.5 — `OpenSslSmimeBackend` implemented and
+  fixture-tested cross-platform. Real bug caught by the fixture tests:
+  `openssl smime -decrypt` on the detected payload (raw CMS DER) needs
+  `-inform DER` — without it openssl tries to parse a MIME content type
+  and fails ("no content type"); `security cms -D` accepts raw DER
+  directly, which is why the macOS path never hit this. Also fixed two
+  pre-existing Linux-only clippy lints in the cfg-gated blocks
+  (`needless_return` — invisible on macOS where the blocks vanish).
 
 ## Living tracker
 
