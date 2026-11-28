@@ -74,6 +74,12 @@ operational verification error, reported via `failure_reason`).
   exit with valid plaintext when the signer key is unknown).
 - 22.11.: rebased onto upstream v0.7.1 (base `7fb7267`), validation green
   (fmt, clippy `-D warnings`, full test suite).
+- 28.11.: rebased onto upstream v0.7.2 (MAIL_DOTENV/MAIL_UPDATE_CHECK
+  opt-outs; three small conflicts resolved). Live-found and fixed: some
+  Ruhl sign-then-envelop mails showed `decrypted+verified` all true but an
+  EMPTY body — the decrypted content was a single-part `text/markdown`
+  body, which general body extraction skipped (not crypto-specific; fixed
+  in `src/mime.rs` for all `text/*` bodies, upstream-relevant on its own).
 - 22.11.: signature verification added (`openssl smime -verify -noverify`)
   and live-verified: own opaque-signed sent mail extracts + `verified:
   true`; real incoming Ruhl sign-then-envelop mail reports
