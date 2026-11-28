@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use mailparse::{DispositionType, MailHeader, ParsedMail};
 
 use crate::errors::{AppError, AppResult};
-use crate::models::AttachmentInfo;
+use crate::models::{AttachmentInfo, CalendarInfo};
 
 /// Parsed message representation
 ///
@@ -35,6 +35,8 @@ pub struct ParsedMessage {
     pub body_html_sanitized: Option<String>,
     /// Attachment metadata
     pub attachments: Vec<AttachmentInfo>,
+    /// Structured calendar invitation (text/calendar part), if any
+    pub calendar: Option<CalendarInfo>,
 }
 
 /// Parse RFC822 message into structured representation
@@ -64,23 +66,24 @@ pub fn parse_message(
         .map_err(|e| AppError::Internal(format!("failed to parse RFC822 message: {e}")))?;
 
     let headers = parse_all_headers(raw)?;
-    let mut body_text = None;
-    let mut body_html = None;
-    let mut attachments = Vec::new();
+    let mut parts = PartsCollector {
+        body_text: None,
+        body_html: None,
+        attachments: Vec::new(),
+        calendar: None,
+    };
 
     walk_parts(
         &parsed,
         "1".to_owned(),
-        &mut body_text,
-        &mut body_html,
-        &mut attachments,
+        &mut parts,
         extract_attachment_text,
         attachment_text_max_chars,
     )?;
 
-    let text = body_text.map(|t| truncate_chars(t, body_max_chars));
+    let text = parts.body_text.map(|t| truncate_chars(t, body_max_chars));
     let html = if include_html {
-        body_html.map(|h| truncate_chars(h, body_max_chars))
+        parts.body_html.map(|h| truncate_chars(h, body_max_chars))
     } else {
         None
     };
@@ -95,7 +98,8 @@ pub fn parse_message(
         headers_all: headers,
         body_text: text,
         body_html_sanitized: html,
-        attachments,
+        attachments: parts.attachments,
+        calendar: parts.calendar,
     })
 }
 
@@ -103,15 +107,27 @@ pub fn parse_message(
 ///
 /// Traverses all MIME parts to extract text/plain, text/html bodies,
 /// and attachment metadata. Handles multipart structures correctly.
+/// Mutable extraction targets for the MIME walk.
+struct PartsCollector {
+    body_text: Option<String>,
+    body_html: Option<String>,
+    attachments: Vec<AttachmentInfo>,
+    calendar: Option<CalendarInfo>,
+}
+
 fn walk_parts(
     part: &ParsedMail<'_>,
     part_id: String,
-    body_text: &mut Option<String>,
-    body_html: &mut Option<String>,
-    attachments: &mut Vec<AttachmentInfo>,
+    parts: &mut PartsCollector,
     extract_attachment_text: bool,
     attachment_text_max_chars: usize,
 ) -> AppResult<()> {
+    let PartsCollector {
+        body_text,
+        body_html,
+        attachments,
+        calendar,
+    } = parts;
     if part.subparts.is_empty() {
         let ctype = part.ctype.mimetype.to_ascii_lowercase();
         let disp = part.get_content_disposition();
@@ -119,9 +135,14 @@ fn walk_parts(
         let is_attachment = disp.disposition == DispositionType::Attachment || filename.is_some();
 
         if !is_attachment {
+            // Empty text parts do not occupy the body slot: Exchange/Outlook
+            // invitations ship an EMPTY text/plain + EMPTY text/html as
+            // alternatives with the actual content only in text/calendar —
+            // a Some("") body must not hide the real content parts.
             if ctype == "text/plain"
                 && body_text.is_none()
                 && let Ok(text) = part.get_body()
+                && !text.trim().is_empty()
             {
                 *body_text = Some(text);
             }
@@ -129,8 +150,22 @@ fn walk_parts(
             if ctype == "text/html"
                 && body_html.is_none()
                 && let Ok(html) = part.get_body()
+                && !html.trim().is_empty()
             {
                 *body_html = Some(ammonia::clean(&html));
+            }
+
+            // Calendar invitations: parse the iCal into a structured block
+            // (method, summary, start/end, location, organizer, uid) so
+            // invites are no longer invisible "empty" mails.
+            if calendar.is_none()
+                && (ctype == "text/calendar" || ctype == "text/x-calendar")
+                && let Ok(raw) = part.get_body()
+            {
+                *calendar = Some(parse_ical_invitation(
+                    &raw,
+                    part.ctype.params.get("method").map(String::as_str),
+                ));
             }
 
             // Other text/* bodies (text/markdown is real-world S/MIME mail
@@ -141,8 +176,11 @@ fn walk_parts(
             if ctype.starts_with("text/")
                 && ctype != "text/plain"
                 && ctype != "text/html"
+                && ctype != "text/calendar"
+                && ctype != "text/x-calendar"
                 && body_text.is_none()
                 && let Ok(text) = part.get_body()
+                && !text.trim().is_empty()
             {
                 *body_text = Some(text);
             }
@@ -178,9 +216,7 @@ fn walk_parts(
         walk_parts(
             sub,
             next_id,
-            body_text,
-            body_html,
-            attachments,
+            parts,
             extract_attachment_text,
             attachment_text_max_chars,
         )?;
@@ -200,6 +236,86 @@ fn attachment_filename(
         .get("filename")
         .cloned()
         .or_else(|| part.ctype.params.get("name").cloned())
+}
+
+/// Parse the core fields of an iCal VEVENT invitation into a structured
+/// block. Values are raw iCal values (dates stay in their native
+/// `YYYYMMDDTHHMMSS[Z]` or TZID-qualified form); long folded lines
+/// (continuation lines starting with a space) are joined first. Unknown
+/// properties are ignored — the block is triage metadata, not a full
+/// RFC 5545 implementation.
+fn parse_ical_invitation(raw: &str, method: Option<&str>) -> CalendarInfo {
+    let mut info = CalendarInfo {
+        method: method.map(str::to_owned),
+        summary: None,
+        dtstart: None,
+        dtend: None,
+        location: None,
+        organizer: None,
+        uid: None,
+    };
+    let mut in_vevent = false;
+
+    for line in unfolded_ical_lines(raw) {
+        let line = line.trim_end();
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            in_vevent = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("END:VEVENT") {
+            in_vevent = false;
+            continue;
+        }
+        if !in_vevent {
+            continue;
+        }
+        // Property lines are `NAME[;params]:value` — split at the first
+        // colon; the name itself may carry parameters (e.g.
+        // `DTSTART;TZID=Europe/Berlin:...`).
+        let Some((head, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = head
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let target = match name.as_str() {
+            "SUMMARY" => &mut info.summary,
+            "DTSTART" => &mut info.dtstart,
+            "DTEND" => &mut info.dtend,
+            "LOCATION" => &mut info.location,
+            "ORGANIZER" => &mut info.organizer,
+            "UID" => &mut info.uid,
+            _ => continue,
+        };
+        // Keep parameters for datetime values (TZID matters for triage).
+        let full_value = if head.contains(';') {
+            format!("{}:{}", head.split_once(';').unwrap_or_default().1, value)
+        } else {
+            value.to_owned()
+        };
+        if target.is_none() {
+            *target = Some(full_value);
+        }
+    }
+    info
+}
+
+/// Join RFC 5545 folded lines (a line starting with a space continues the
+/// previous one) into logical lines.
+fn unfolded_ical_lines(raw: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t'))
+            && let Some(last) = lines.last_mut()
+        {
+            last.push_str(rest);
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    lines
 }
 
 /// A single attachment with its decoded (binary) bytes.
@@ -463,5 +579,116 @@ plain variant\r\n\
         assert_eq!(att.bytes, b"hello world");
         // The part_id from collect_attachments lines up with parse_message's.
         assert_eq!(att.part_id, meta_part_id);
+    }
+
+    /// Exchange/Outlook invitations: multipart/alternative with EMPTY
+    /// text/plain + EMPTY text/html and the actual content only in a
+    /// text/calendar part (method=REQUEST). Formerly invisible — the empty
+    /// plain part occupied the body slot and the calendar part was dropped.
+    #[test]
+    fn extracts_calendar_invitation_from_empty_alternatives() {
+        let raw = b"From: a@example.com\r\n\
+Subject: Einladung\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=BB\r\n\
+\r\n\
+\r\n\
+--BB\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+\r\n\
+--BB\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+\r\n\
+--BB\r\n\
+Content-Type: text/calendar; method=REQUEST; charset=UTF-8\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\
+\r\n\
+BEGIN:VCALENDAR\r\n\
+METHOD:REQUEST\r\n\
+BEGIN:VEVENT\r\n\
+UID:20261203A1@example.com\r\n\
+SUMMARY:RZ Strategie\r\n\
+DTSTART;TZID=Europe/Berlin:20261203T090000\r\n\
+DTEND;TZID=Europe/Berlin:20261203T110000\r\n\
+LOCATION:Besprechungsraum 1\r\n\
+ORGANIZER;CN=Engstler:mailto:engstler@example.com\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n\
+--BB--\r\n";
+        let parsed = parse_message(raw, 1_000, false, false, 10_000).unwrap();
+        // The empty parts no longer hide the content: no fake empty body…
+        assert_eq!(parsed.body_text, None);
+        // …and the structured invitation is visible.
+        let calendar = parsed.calendar.as_ref().expect("calendar block");
+        assert_eq!(calendar.method.as_deref(), Some("REQUEST"));
+        assert_eq!(calendar.summary.as_deref(), Some("RZ Strategie"));
+        assert_eq!(
+            calendar.dtstart.as_deref(),
+            Some("TZID=Europe/Berlin:20261203T090000")
+        );
+        assert_eq!(calendar.location.as_deref(), Some("Besprechungsraum 1"));
+        assert_eq!(
+            calendar.organizer.as_deref(),
+            Some("CN=Engstler:mailto:engstler@example.com")
+        );
+        assert_eq!(calendar.uid.as_deref(), Some("20261203A1@example.com"));
+    }
+
+    /// iCal folding: long lines continue on the next line after a space.
+    #[test]
+    fn ical_folded_summary_lines_join() {
+        let raw = b"Content-Type: text/calendar; method=REQUEST\r\n\
+\r\n\
+BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+SUMMARY:Save the Date CODE-Jahrestagung \r\n 2027/Annual Conference\r\n\
+DTSTART:20270601T090000Z\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let parsed = parse_message(raw, 1_000, false, false, 10_000).unwrap();
+        let calendar = parsed.calendar.as_ref().expect("calendar block");
+        assert_eq!(
+            calendar.summary.as_deref(),
+            Some("Save the Date CODE-Jahrestagung 2027/Annual Conference")
+        );
+        assert_eq!(calendar.dtstart.as_deref(), Some("20270601T090000Z"));
+    }
+
+    /// Calendar parts as ATTACHMENTS (filename present, e.g. invite.ics)
+    /// stay attachments — they are not body content and not double-parsed.
+    #[test]
+    fn calendar_attachment_stays_attachment() {
+        let raw = b"Content-Type: multipart/mixed; boundary=BB\r\n\
+\r\n\
+--BB\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+Please see the attached invitation.\r\n\
+--BB\r\n\
+Content-Type: text/calendar; method=REQUEST; name=\"invite.ics\"\r\n\
+Content-Disposition: attachment; filename=\"invite.ics\"\r\n\
+\r\n\
+BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+SUMMARY:X\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n\
+--BB--\r\n";
+        let parsed = parse_message(raw, 1_000, false, false, 10_000).unwrap();
+        assert_eq!(
+            parsed.body_text.as_deref(),
+            Some("Please see the attached invitation.")
+        );
+        assert_eq!(
+            parsed.calendar, None,
+            "attachment calendar is not parsed into the block"
+        );
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(
+            parsed.attachments[0].filename.as_deref(),
+            Some("invite.ics")
+        );
     }
 }
