@@ -198,8 +198,11 @@ async fn cert_valid(cert_pem: &[u8], timeout: Duration) -> bool {
 }
 
 /// All matching keychain certificates for an address (`security
-/// find-certificate -e <email> -p`, concatenated PEM). macOS only; the
-/// command does not exist elsewhere and is never invoked there.
+/// find-certificate -a -e <email> -p`, concatenated PEM — `-a` is
+/// essential: without it only the FIRST match prints, which can be an
+/// expired predecessor of a valid certificate, and the ranking below
+/// would never see the good one). macOS only; the command does not exist
+/// elsewhere and is never invoked there.
 #[cfg(target_os = "macos")]
 async fn keychain_certificates(
     email: &str,
@@ -209,6 +212,7 @@ async fn keychain_certificates(
         &PathBuf::from("/usr/bin/security"),
         &[
             "find-certificate".to_owned(),
+            "-a".to_owned(),
             "-e".to_owned(),
             email.to_owned(),
             "-p".to_owned(),
