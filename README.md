@@ -882,11 +882,15 @@ encryptable, even though their certificates never reach the macOS keychain.
 
 Recipients are looked up per send: macOS keychain first (`security
 find-certificate`, most current certificate wins), then the harvest store
-(`~/.mail-mcp/smime-certs/`, `MAIL_SMIME_CERT_STORE_DIR` to relocate). A
-recipient without a usable certificate aborts the send with the address
-named — never a silent plaintext fallback; `smime_encrypt: false` is the
-explicit escape. With `smime_sign: true` at the same time the message is
-signed first, then the signed message is encrypted (sign-then-envelop).
+(`~/.mail-mcp/smime-certs/`, `MAIL_SMIME_CERT_STORE_DIR` to relocate) — one
+server-wide pool, shared across accounts like the keychain: a certificate
+collected while reading on one account encrypts outgoing mail from any
+other. The sender is always encrypted for as well (the sent copy stays
+readable; `recipients` in the response lists the sender first). A missing
+certificate — the sender's or any recipient's — aborts the send with the
+address named; never a silent plaintext fallback; `smime_encrypt: false` is
+the explicit escape. With `smime_sign: true` at the same time the message
+is signed first, then the signed message is encrypted (sign-then-envelop).
 
 S/MIME signing uses the macOS keychain or file-based key material
 (`MAIL_SMIME_<ID>_KEY`, PKCS#12/PEM — platform parity with Linux); PGP

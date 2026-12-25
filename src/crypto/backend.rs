@@ -161,6 +161,20 @@ pub trait DecryptBackend: Send + Sync {
         timeout: Duration,
     ) -> BoxFuture<'a, Result<Vec<u8>, CryptoStepError>>;
 
+    /// The account's own certificate (PEM) matching `from_email`, for
+    /// self-encryption of outgoing mail — the sent copy must stay
+    /// readable for the sender (Apple-Mail semantics). File backends
+    /// return the certificate of their key material (guaranteed to pair
+    /// with a private key the sender holds); keychain backends return
+    /// `None` and the caller falls back to the cert store (whose keychain
+    /// source covers them). `None` is not an error: the store resolution
+    /// decides whether the sender can be encrypted for.
+    fn smime_own_cert<'a>(
+        &'a self,
+        from_email: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Option<Vec<u8>>>;
+
     /// Decrypt a PGP payload (armored or binary OpenPGP message).
     fn pgp_decrypt<'a>(
         &'a self,

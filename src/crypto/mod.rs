@@ -370,8 +370,9 @@ pub struct SendCryptoBlock {
     /// recipients in [`Self::recipients`]
     #[serde(default)]
     pub encrypted: bool,
-    /// Recipient addresses the message was encrypted for (lower-cased,
-    /// deduplicated; bounded by the send-tool recipient limits)
+    /// Recipient addresses the message was encrypted for — the sender
+    /// first (always: the sent copy must stay readable), then To/Cc/Bcc,
+    /// lower-cased, deduplicated, bounded by the send-tool recipient limits
     #[serde(default)]
     pub recipients: Vec<String>,
     /// Signer common name
@@ -623,6 +624,35 @@ impl CryptoService {
             return;
         };
         let _ = self.cert_store.harvest(cert_pem, self.timeout).await;
+    }
+
+    /// The sender's own certificate for self-encryption (the sent copy
+    /// must stay readable). The account's key material first — its
+    /// certificate pairs with its private key, so the sender can always
+    /// decrypt — then the cert store (whose keychain source covers macOS
+    /// keychain accounts). **Fail-closed:** without a usable certificate
+    /// the send is aborted; a sent copy nobody can read must never happen
+    /// silently.
+    async fn sender_cert(&self, account_id: &str, sender: &str) -> AppResult<Vec<u8>> {
+        if let Some(cert) = self
+            .smime_backend_for(account_id)
+            .smime_own_cert(sender, self.timeout)
+            .await
+        {
+            return Ok(cert);
+        }
+        match self.cert_store.recipient_cert(sender, self.timeout).await {
+            Ok(Some(cert)) => Ok(cert),
+            Ok(None) => Err(AppError::invalid(format!(
+                "S/MIME encryption requires the sender's certificate (the sent copy must stay \
+                 readable): no usable certificate for '{sender}' — use the account's key \
+                 material or collect the certificate via the cert store"
+            ))),
+            Err(error) => Err(AppError::invalid(format!(
+                "cannot resolve the sender's S/MIME certificate for '{sender}': {}",
+                error.message
+            ))),
+        }
     }
 
     /// The S/MIME backend for an account: the openssl file backend when
@@ -1080,12 +1110,20 @@ impl CryptoService {
                 .await;
         }
 
-        // Resolve every recipient's certificate BEFORE touching the
-        // message: a partial recipient set would silently leak content to
-        // the unencrypted rest — fail closed with the addresses named.
-        let mut resolved: Vec<(String, Vec<u8>)> = Vec::new();
+        // The SENDER is always an encryption recipient (Apple-Mail
+        // semantics): the sent copy must stay readable for the sender,
+        // even when the sender is not among To/Cc/Bcc. Resolution: the
+        // account's own key material first (its certificate pairs with
+        // its private key — guaranteed decryptable), then the cert store.
+        let sender = bare_address(from_email);
+        let mut resolved: Vec<(String, Vec<u8>)> =
+            vec![(sender.clone(), self.sender_cert(account_id, &sender).await?)];
+        let mut seen = std::collections::BTreeSet::from([sender]);
+
+        // Every further recipient, BEFORE touching the message: a partial
+        // recipient set would silently leak content to the unencrypted
+        // rest — fail closed with the addresses named.
         let mut missing: Vec<String> = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
         for email in recipient_emails {
             let email = bare_address(email);
             if email.is_empty() || !seen.insert(email.clone()) {
@@ -1833,8 +1871,9 @@ classified\r\n";
     }
 
     #[tokio::test]
-    async fn outgoing_encryption_fails_closed_naming_missing_recipients() {
+    async fn outgoing_encryption_fails_closed_naming_missing_senders_and_recipients() {
         let store = tempfile::tempdir().expect("tempdir");
+        let fixtures = tempfile::tempdir().expect("tempdir");
         let config = CryptoConfig::load(&settings(&[
             ("MAIL_SMIME_WORK_ENABLED", "true"),
             ("MAIL_SMIME_CERT_STORE_DIR", store.path().to_str().unwrap()),
@@ -1849,6 +1888,9 @@ MIME-Version: 1.0\r\n\
 Content-Type: text/plain\r\n\
 \r\n\
 hello\r\n";
+
+        // No sender certificate anywhere: the send aborts on the sender
+        // first — a sent copy nobody can read must never happen.
         let error = service
             .outgoing_crypto(
                 "work",
@@ -1861,8 +1903,61 @@ hello\r\n";
             .await
             .unwrap_err();
         let message = error.to_string().to_ascii_lowercase();
+        assert!(message.contains("sender's certificate"), "got: {message}");
+        assert!(message.contains("a@example.com"), "got: {message}");
+
+        // With the sender resolvable, the missing RECIPIENT is named —
+        // with the explicit plaintext escape in the message.
+        let (.., sender_pem) = throwaway_cert(fixtures.path(), "sender@example.invalid").await;
+        service
+            .harvest_signer_cert(&config.accounts["work"], Some(&sender_pem))
+            .await;
+        let error = service
+            .outgoing_crypto(
+                "work",
+                None,
+                Some(true),
+                rfc822,
+                "sender@example.invalid",
+                &["nobody@example.invalid".to_owned()],
+            )
+            .await
+            .unwrap_err();
+        let message = error.to_string().to_ascii_lowercase();
         assert!(message.contains("nobody@example.invalid"), "got: {message}");
         assert!(message.contains("smime_encrypt=false"), "got: {message}");
+    }
+
+    /// Throwaway self-signed certificate: `(cert_path, key_path, pem)`,
+    /// valid 2 days, subject email = `email`.
+    async fn throwaway_cert(
+        dir: &std::path::Path,
+        email: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
+        let stem = email.replace('@', "_at_");
+        let cert = dir.join(format!("{stem}.pem"));
+        let key = dir.join(format!("{stem}.key"));
+        let out = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "2",
+                "-nodes",
+                "-subj",
+                &format!("/CN=Fixture {email}/emailAddress={email}"),
+            ])
+            .output()
+            .expect("openssl spawn");
+        assert!(out.status.success(), "fixture generation failed");
+        let pem = std::fs::read(&cert).unwrap();
+        (cert, key, pem)
     }
 
     /// End-to-end phase 2b roundtrip with a throwaway certificate (same
@@ -1875,29 +1970,13 @@ hello\r\n";
     #[tokio::test]
     async fn harvest_then_encrypt_roundtrip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cert_path = dir.path().join("cert.pem");
-        let key_path = dir.path().join("key.pem");
 
-        let out = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-keyout",
-                key_path.to_str().unwrap(),
-                "-out",
-                cert_path.to_str().unwrap(),
-                "-days",
-                "2",
-                "-nodes",
-                "-subj",
-                "/CN=Roundtrip Fixture/emailAddress=roundtrip@example.invalid",
-            ])
-            .output()
-            .expect("openssl spawn");
-        assert!(out.status.success(), "fixture generation failed");
-        let cert_pem = std::fs::read(&cert_path).unwrap();
+        // TWO throwaway identities: the sender (whose sent copy must stay
+        // readable) and the recipient.
+        let (sender_cert, sender_key, sender_pem) =
+            throwaway_cert(dir.path(), "sender@example.invalid").await;
+        let (recip_cert, recip_key, recip_pem) =
+            throwaway_cert(dir.path(), "roundtrip@example.invalid").await;
 
         // Store + harvest (keyed by the CERTIFICATE's email, not From).
         let store = tempfile::tempdir().expect("tempdir");
@@ -1910,14 +1989,16 @@ hello\r\n";
         let account = config.accounts["work"].clone();
         // No HARVEST_CERTS key set: harvest is automatic in the S/MIME
         // read path since the default flip.
-        service.harvest_signer_cert(&account, Some(&cert_pem)).await;
+        for pem in [&sender_pem, &recip_pem] {
+            service.harvest_signer_cert(&account, Some(pem)).await;
+        }
         assert!(
             store.path().join("roundtrip@example.invalid.pem").exists(),
             "harvest must key the store by the certificate email"
         );
 
         // Outgoing encryption for the harvested recipient.
-        let rfc822 = b"From: sender@example.com\r\n\
+        let rfc822 = b"From: sender@example.invalid\r\n\
 To: roundtrip@example.invalid\r\n\
 Subject: classified\r\n\
 Message-ID: <rt@example.com>\r\n\
@@ -1931,7 +2012,7 @@ the eagle lands at dawn\r\n";
                 None,
                 Some(true),
                 rfc822,
-                "sender@example.com",
+                "sender@example.invalid",
                 &["Roundtrip Fixture <roundtrip@example.invalid>".to_owned()],
             )
             .await
@@ -1939,37 +2020,45 @@ the eagle lands at dawn\r\n";
             .expect("result");
         assert!(block.encrypted);
         assert!(!block.signed);
-        assert_eq!(block.recipients, ["roundtrip@example.invalid"]);
+        // The sender is always the first encryption recipient: the sent
+        // copy must stay readable (Apple-Mail semantics).
+        assert_eq!(
+            block.recipients,
+            ["sender@example.invalid", "roundtrip@example.invalid"]
+        );
 
         // Our own read path recognizes the produced structure.
         let detected = super::detect::detect(&wrapped).expect("our wrap must be detected");
         assert_eq!(detected.kind, super::detect::CryptoKind::SmimeEnveloped);
 
-        // Decrypt back with the throwaway key: byte-identical MIME entity
-        // (the `-binary` guarantee).
+        // Decrypt back as RECIPIENT and as SENDER (the sent-copy reader):
+        // byte-identical MIME entity both times (the `-binary` guarantee
+        // and the self-encryption proof).
         let der_file = dir.path().join("payload.der");
         std::fs::write(&der_file, &detected.payload).unwrap();
-        let out = std::process::Command::new("openssl")
-            .args([
-                "smime",
-                "-decrypt",
-                "-inform",
-                "DER",
-                "-in",
-                der_file.to_str().unwrap(),
-                "-recip",
-                cert_path.to_str().unwrap(),
-                "-inkey",
-                key_path.to_str().unwrap(),
-            ])
-            .output()
-            .expect("openssl decrypt spawn");
-        assert!(out.status.success(), "decrypt failed");
         let parts = super::split_message_entity(rfc822).expect("must split");
         let entity = super::rebuild_entity(&parts);
-        assert_eq!(
-            out.stdout, entity,
-            "decrypted entity must be byte-identical"
-        );
+        for (cert, key) in [(&recip_cert, &recip_key), (&sender_cert, &sender_key)] {
+            let out = std::process::Command::new("openssl")
+                .args([
+                    "smime",
+                    "-decrypt",
+                    "-inform",
+                    "DER",
+                    "-in",
+                    der_file.to_str().unwrap(),
+                    "-recip",
+                    cert.to_str().unwrap(),
+                    "-inkey",
+                    key.to_str().unwrap(),
+                ])
+                .output()
+                .expect("openssl decrypt spawn");
+            assert!(out.status.success(), "decrypt failed");
+            assert_eq!(
+                out.stdout, entity,
+                "decrypted entity must be byte-identical for every recipient"
+            );
+        }
     }
 }

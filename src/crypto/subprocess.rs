@@ -559,6 +559,17 @@ impl DecryptBackend for SecurityCmsBackend {
         Box::pin(async move { sign_opaque_cms(entity, signer, timeout).await })
     }
 
+    fn smime_own_cert<'a>(
+        &'a self,
+        _from_email: &'a str,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Option<Vec<u8>>> {
+        // The keychain backend has no key file; the sender's certificate
+        // resolves through the cert store, whose keychain source covers
+        // macOS accounts.
+        Box::pin(async move { None })
+    }
+
     fn pgp_decrypt<'a>(
         &'a self,
         _ciphertext: &'a [u8],
@@ -1152,6 +1163,27 @@ impl DecryptBackend for OpenSslSmimeBackend {
         })
     }
 
+    fn smime_own_cert<'a>(
+        &'a self,
+        from_email: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            // Self-encryption must use a certificate the sender can actually
+            // decrypt with — the key-material certificate pairs with the
+            // private key in the very same file. Only when the From matches
+            // the material's addresses; otherwise fall through to the store.
+            let material = self.material(timeout).await.ok()?;
+            let from = from_email.trim().to_ascii_lowercase();
+            (material
+                .info
+                .emails
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&from)))
+            .then(|| material.cert_pem.clone())
+        })
+    }
+
     fn pgp_decrypt<'a>(
         &'a self,
         _ciphertext: &'a [u8],
@@ -1305,6 +1337,14 @@ impl DecryptBackend for GpgBackend {
                 "gpg backend does not handle S/MIME",
             ))
         })
+    }
+
+    fn smime_own_cert<'a>(
+        &'a self,
+        _from_email: &'a str,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move { None })
     }
 
     fn pgp_decrypt<'a>(

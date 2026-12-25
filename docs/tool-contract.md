@@ -598,16 +598,21 @@ the optional `smime_encrypt` parameter (mirroring `smime_sign`):
   (`MAIL_SMIME_<ACCOUNT>_ENCRYPT_DEFAULT`).
 - `smime_encrypt: true` encrypts the message (enveloped-data, AES-256,
   Apple-Mail pkcs7-mime structure) for every recipient — To, CC and BCC
-  alike. `smime_sign: true` at the same time signs first and then
-  encrypts the signed message (sign-then-envelop, the Apple-Mail flow
-  and the mirror image of the Ruhl-style double layer the read path
-  decrypts).
-- **Fail-closed:** a recipient without a usable certificate aborts the
-  send before anything is sent, with the addresses named. The agent
-  decides: harvest the certificate (receive one signed mail with
-  `MAIL_SMIME_<ACCOUNT>_HARVEST_CERTS=true`), or send plaintext
-  explicitly (`smime_encrypt: false`). A partial encryption (encrypted
-  for some recipients only) is never attempted.
+  alike — **and always for the sender**: the sent copy must stay
+  readable for the sender (Apple-Mail semantics), even when the sender
+  is not among the recipients. The sender's certificate resolves from
+  the account's own key material first (file backend — its certificate
+  pairs with its private key), then from the cert store; the sender is
+  the first entry of the response's `recipients` list. `smime_sign:
+  true` at the same time signs first and then encrypts the signed
+  message (sign-then-envelop, the Apple-Mail flow and the mirror image
+  of the Ruhl-style double layer the read path decrypts).
+- **Fail-closed:** a missing certificate — the sender's or any
+  recipient's — aborts the send before anything is sent, with the
+  addresses named. The agent decides: harvest the certificate (receive
+  one signed mail, `MAIL_SMIME_<ACCOUNT>_HARVEST_CERTS` defaults to on),
+  or send plaintext explicitly (`smime_encrypt: false`). A partial
+  encryption (encrypted for some recipients only) is never attempted.
 - Recipient certificates resolve from the macOS keychain first
   (`security find-certificate -e <email> -p`, most current match wins),
   then from the harvest store (`MAIL_SMIME_CERT_STORE_DIR`, the only

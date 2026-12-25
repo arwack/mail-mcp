@@ -369,8 +369,15 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   is stored (`openssl smime -verify -signer <temp>`), keyed by the
   CERTIFICATE's own email (never the `From` header — verified signature
   under spoofed From must not poison the store), only currently-valid
-  certs, last verified mail wins. **Fail-closed:** a recipient without a
-  usable certificate aborts the send with the addresses named
+  certs, last verified mail wins. The store is ONE server-wide pool
+  (like the keychain): a certificate harvested while reading on one
+  account encrypts outgoing mail from any other account. **The sender
+  is always an encryption recipient** (the sent copy must stay
+  readable): their certificate resolves from the account's own key
+  material first (`DecryptBackend::smime_own_cert` — the file backend's
+  certificate pairs with its private key), then the cert store.
+  **Fail-closed:** the sender or a recipient without a usable
+  certificate aborts the send with the addresses named
   (`smime_encrypt: false` is the explicit plaintext escape); no partial
   encryption. Encryption itself is pure public-key (`openssl smime
   -encrypt -aes256 -binary`, cross-platform, no account backend needed).
