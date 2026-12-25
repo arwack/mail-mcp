@@ -241,7 +241,7 @@ Output `data`:
   - `subject?`
   - `flags?`
   - `headers?` (curated by default; full when requested)
-  - `body_text?` (bounded)
+  - `body_text?` (bounded; empty/absent does NOT mean the mail is empty — see below)
   - `body_html?` (sanitized and bounded)
   - `attachments?`: array (max 50) of:
     - `filename?`
@@ -249,6 +249,13 @@ Output `data`:
     - `size_bytes`
     - `part_id`
     - `extracted_text?` (bounded)
+  - `calendar?`: structured invitation (`method`, `summary`, `dtstart`, `dtend`, `location`, `organizer`, `uid`) when a `text/calendar` part exists — for invitation mails this is typically the entire content, `body_text` is often empty
+  - `crypto?`: S/MIME/PGP status block when an encrypted/signed structure was detected for a crypto-configured account (see the crypto section below)
+
+Envelope `summary` is content-aware: when `body_text` is empty, it names the
+field the content lives in (calendar invitation, crypto object, HTML body, or
+attachments) instead of a bare "Message retrieved", so clients do not mistake
+an invitation for an empty mail.
 
 PDF extraction rules:
 - only `application/pdf`

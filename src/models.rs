@@ -184,14 +184,19 @@ pub struct MessageDetail {
     pub flags: Option<Vec<String>>,
     /// All headers or curated subset (if `include_headers=true`)
     pub headers: Option<Vec<(String, String)>>,
-    /// Plain text body (truncated to `body_max_chars`)
+    /// Plain text body (truncated to `body_max_chars`). Empty or absent does
+    /// NOT mean the mail has no content: check `body_html`, `calendar`, and
+    /// `attachments` before treating the message as empty.
     pub body_text: Option<String>,
-    /// Sanitized HTML body (if `include_html=true`, truncated)
+    /// Sanitized HTML body (only when requested via `include_html=true`,
+    /// truncated). HTML-only mail carries its content here while `body_text`
+    /// is empty — call again with `include_html=true` in that case.
     pub body_html: Option<String>,
     /// Attachment metadata (up to `MAX_ATTACHMENTS`)
     pub attachments: Option<Vec<AttachmentInfo>>,
-    /// Structured calendar invitation (text/calendar part), if any.
-    /// Absent otherwise — inert for mail without invitations.
+    /// Structured calendar invitation (text/calendar part), if any. For
+    /// invitation mails this is typically the entire content — `body_text`
+    /// is often empty. Absent otherwise — inert for mail without invitations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<CalendarInfo>,
     /// S/MIME/PGP status when an encrypted/signed structure was detected for
@@ -323,7 +328,8 @@ pub struct GetMessageInput {
     /// Include all headers (if `true`, overrides curated header list)
     #[serde(default)]
     pub include_all_headers: bool,
-    /// Include sanitized HTML body
+    /// Include sanitized HTML body. Needed for HTML-only mail — its content
+    /// does not appear in `body_text`.
     #[serde(default)]
     pub include_html: bool,
     /// Extract text from PDF attachments

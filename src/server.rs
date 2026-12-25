@@ -399,7 +399,7 @@ impl MailImapServer {
     /// attachments. Supports bounded enrichment (char limits, optional HTML).
     #[tool(
         name = "imap_get_message",
-        description = "Get parsed message details",
+        description = "Get parsed message details. Content may arrive in several fields: body_text, body_html (only when include_html=true), attachments, a calendar object (structured invitation — invitation mails often have an empty body_text and carry their entire content there), or a crypto object (S/MIME/PGP status after transparent decryption). An empty or missing body_text does NOT mean the mail is empty: inspect calendar, attachments, and crypto before concluding that.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -417,7 +417,7 @@ impl MailImapServer {
             "imap_get_message",
             self.get_message_impl(input)
                 .await
-                .map(|data| ("Message retrieved".to_owned(), data)),
+                .map(|data| (message_retrieved_summary(&data), data)),
         )
     }
 
@@ -5508,13 +5508,69 @@ fn cap_mailboxes(mut all: Vec<MailboxInfo>, max: usize) -> (Vec<MailboxInfo>, us
     (all, total, truncated)
 }
 
+/// Content-aware summary for `imap_get_message` responses.
+///
+/// Names the field a message's content lives in when the plain-text body is
+/// absent, so a client never mistakes an invitation (or an HTML-only mail)
+/// for an empty message from the summary alone. Built from the serialized
+/// response, so `body_html` is only known when the caller requested it
+/// (`include_html=true`); the generic fallback covers the rest.
+fn message_retrieved_summary(data: &serde_json::Value) -> String {
+    let message = &data["message"];
+    if !message.is_object() {
+        return "Message retrieved".to_owned();
+    }
+    let body_text = message["body_text"].as_str().unwrap_or_default().trim();
+    let calendar = message["calendar"].as_object();
+    if !body_text.is_empty() {
+        return if calendar.is_some() {
+            "Message retrieved — body plus a calendar invitation (see the calendar object)"
+                .to_owned()
+        } else {
+            "Message retrieved".to_owned()
+        };
+    }
+    if let Some(calendar) = calendar {
+        let method = calendar["method"].as_str().unwrap_or("invitation");
+        let summary = calendar["summary"].as_str().unwrap_or("unnamed event");
+        return format!(
+            "Message retrieved — body_text is empty; the content is a calendar {method} \
+             (\"{summary}\") — see the calendar object"
+        );
+    }
+    // Crypto detected but body still empty means decryption failed (a
+    // successful decrypt replaces the body transparently) — the raw part
+    // listings would mislead, so the crypto object is the pointer.
+    if message["crypto"].is_object() {
+        return "Message retrieved — body_text is empty; see the crypto object for S/MIME or PGP status".to_owned();
+    }
+    if message["body_html"]
+        .as_str()
+        .is_some_and(|html| !html.trim().is_empty())
+    {
+        return "Message retrieved — body_text is empty; the content is the HTML body (body_html)"
+            .to_owned();
+    }
+    if message["attachments"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        return "Message retrieved — body_text is empty; the content is in the attachments"
+            .to_owned();
+    }
+    "Message retrieved — body_text is empty and no calendar, HTML, or attachment content was \
+         returned; an HTML-only mail needs include_html=true"
+        .to_owned()
+}
+
 #[cfg(test)]
 /// Tests for server-side validation and encoding helpers.
 mod tests {
     use super::{
         build_search_query, cap_mailboxes, encode_raw_source_base64, escape_imap_quoted,
-        mailbox_in_scope, normalize_thread_message_id, partition_round_robin, read_attachment_file,
-        resolve_download_dir, sanitize_attachment_filename, select_attachment, sort_newest_first,
+        mailbox_in_scope, message_retrieved_summary, normalize_thread_message_id,
+        partition_round_robin, read_attachment_file, resolve_download_dir,
+        sanitize_attachment_filename, select_attachment, sort_newest_first,
         validate_email_no_wrapper_leak, validate_flag, validate_mailbox, validate_search_input,
         validate_search_text,
     };
@@ -6065,5 +6121,93 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    // --- message_retrieved_summary -----------------------------------------
+
+    /// Minimal `imap_get_message` response body for summary tests: a message
+    /// object with the fields the summary inspects.
+    fn message_response(
+        body_text: Option<&str>,
+        body_html: Option<&str>,
+        calendar: Option<serde_json::Value>,
+        attachments: usize,
+        crypto: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut message = serde_json::json!({
+            "message_id": "imap:default:INBOX:1:2",
+            "body_text": body_text,
+            "body_html": body_html,
+            "attachments": vec![serde_json::json!({"part_id": "2"}); attachments],
+        });
+        if let Some(calendar) = calendar {
+            message["calendar"] = calendar;
+        }
+        if let Some(crypto) = crypto {
+            message["crypto"] = crypto;
+        }
+        serde_json::json!({ "status": "ok", "message": message })
+    }
+
+    #[test]
+    fn summary_points_at_calendar_when_body_is_empty() {
+        let calendar = serde_json::json!({
+            "method": "REQUEST",
+            "summary": "Save the Date",
+        });
+        let data = message_response(Some("   "), None, Some(calendar), 0, None);
+        let summary = message_retrieved_summary(&data);
+        assert!(summary.contains("calendar REQUEST"), "got: {summary}");
+        assert!(summary.contains("Save the Date"), "got: {summary}");
+        assert!(summary.contains("calendar object"), "got: {summary}");
+    }
+
+    #[test]
+    fn summary_names_body_plus_calendar_and_plain_retrieval() {
+        let calendar = serde_json::json!({"method": "REPLY"});
+        let data = message_response(Some("See you there"), None, Some(calendar), 0, None);
+        let summary = message_retrieved_summary(&data);
+        assert_eq!(
+            summary,
+            "Message retrieved — body plus a calendar invitation (see the calendar object)"
+        );
+
+        let data = message_response(Some("plain body"), None, None, 0, None);
+        assert_eq!(message_retrieved_summary(&data), "Message retrieved");
+    }
+
+    #[test]
+    fn summary_points_at_crypto_html_and_attachments_in_turn() {
+        // crypto with empty body (decryption failed — body stays original)
+        let data = message_response(
+            None,
+            None,
+            None,
+            0,
+            Some(serde_json::json!({"encrypted": true, "decrypted": false})),
+        );
+        let summary = message_retrieved_summary(&data);
+        assert!(summary.contains("crypto object"), "got: {summary}");
+
+        // HTML body present (include_html=true)
+        let data = message_response(None, Some("<p>hi</p>"), None, 0, None);
+        let summary = message_retrieved_summary(&data);
+        assert!(summary.contains("HTML body"), "got: {summary}");
+
+        // attachments only
+        let data = message_response(None, None, None, 2, None);
+        let summary = message_retrieved_summary(&data);
+        assert!(summary.contains("attachments"), "got: {summary}");
+    }
+
+    #[test]
+    fn summary_fallback_suggests_include_html_and_survives_missing_message() {
+        let data = message_response(None, None, None, 0, None);
+        let summary = message_retrieved_summary(&data);
+        assert!(summary.contains("include_html=true"), "got: {summary}");
+
+        // failed fetch: message is null — summary stays neutral
+        let data = serde_json::json!({"status": "failed", "message": null});
+        assert_eq!(message_retrieved_summary(&data), "Message retrieved");
     }
 }
