@@ -363,9 +363,10 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   -p`, most current match wins: not expired, latest expiration — the
   signer-selection policy), then the harvest store
   (`MAIL_SMIME_CERT_STORE_DIR`, default `~/.mail-mcp/smime-certs/`,
-  `<email>.pem` — the only source on Linux). Harvest (`HARVEST_CERTS=true`)
-  stores the VERIFIED signer cert of incoming S/MIME during the read
-  path (`openssl smime -verify -signer <temp>`), keyed by the
+  `<email>.pem` — the only source on Linux). Harvest is AUTOMATIC
+  inside the S/MIME-enabled read path (opt-out:
+  `HARVEST_CERTS=false`): the VERIFIED signer cert of incoming S/MIME
+  is stored (`openssl smime -verify -signer <temp>`), keyed by the
   CERTIFICATE's own email (never the `From` header — verified signature
   under spoofed From must not poison the store), only currently-valid
   certs, last verified mail wins. **Fail-closed:** a recipient without a

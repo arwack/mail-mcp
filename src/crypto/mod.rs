@@ -79,8 +79,9 @@ pub struct AccountCryptoConfig {
     /// must never silently fall back to plaintext.
     pub encrypt_default: bool,
     /// Harvest verified signer certificates from incoming S/MIME into the
-    /// recipient cert store (`MAIL_SMIME_<ID>_HARVEST_CERTS`), keyed by the
-    /// certificate's own email address.
+    /// recipient cert store (keyed by the certificate's own email). Runs
+    /// automatically inside the S/MIME read path;
+    /// `MAIL_SMIME_<ID>_HARVEST_CERTS=false` opts out.
     pub harvest_certs: bool,
     /// Pinned signer certificate (`MAIL_SMIME_<ID>_SIGNER_SKID`,
     /// `security find-identity` hash); unset = auto-selection by From
@@ -187,7 +188,7 @@ impl CryptoConfig {
             account.harvest_certs = crate::config::parse_bool_setting(
                 settings,
                 &format!("{prefix}HARVEST_CERTS"),
-                false,
+                true,
             )?;
             account.signer_skid =
                 setting_value(settings, &format!("{prefix}SIGNER_SKID")).map(str::to_owned);
@@ -609,10 +610,11 @@ impl CryptoService {
     }
 
     /// Store the signer certificate of a verified incoming message for
-    /// future outgoing encryption (`MAIL_SMIME_<ID>_HARVEST_CERTS=true`).
-    /// Keyed by the certificate's own email address — never the `From`
-    /// header (a verified signature under a spoofed From must not poison
-    /// the store for that address).
+    /// future outgoing encryption — automatic inside the S/MIME read path
+    /// (opt-out via `MAIL_SMIME_<ID>_HARVEST_CERTS=false`). Keyed by the
+    /// certificate's own email address — never the `From` header (a
+    /// verified signature under a spoofed From must not poison the store
+    /// for that address).
     async fn harvest_signer_cert(&self, account: &AccountCryptoConfig, cert_pem: Option<&[u8]>) {
         if !account.harvest_certs {
             return;
@@ -1744,17 +1746,25 @@ hello\r\n\
         let config = CryptoConfig::load(&settings(&[
             ("MAIL_SMIME_WORK_ENABLED", "true"),
             ("MAIL_SMIME_WORK_ENCRYPT_DEFAULT", "true"),
-            ("MAIL_SMIME_WORK_HARVEST_CERTS", "true"),
             ("MAIL_SMIME_CERT_STORE_DIR", "/tmp/cert-store"),
         ]))
         .unwrap();
         let account = &config.accounts["work"];
         assert!(account.encrypt_default);
+        // Harvest is automatic inside the S/MIME read path — absent = on.
         assert!(account.harvest_certs);
         assert_eq!(
             config.cert_store_dir.as_deref(),
             Some(std::path::Path::new("/tmp/cert-store"))
         );
+
+        // Explicit opt-out wins; accounts without any key stay inert.
+        let config = CryptoConfig::load(&settings(&[
+            ("MAIL_SMIME_WORK_ENABLED", "true"),
+            ("MAIL_SMIME_WORK_HARVEST_CERTS", "false"),
+        ]))
+        .unwrap();
+        assert!(!config.accounts["work"].harvest_certs);
     }
 
     #[test]
@@ -1893,12 +1903,13 @@ hello\r\n";
         let store = tempfile::tempdir().expect("tempdir");
         let config = CryptoConfig::load(&settings(&[
             ("MAIL_SMIME_WORK_ENABLED", "true"),
-            ("MAIL_SMIME_WORK_HARVEST_CERTS", "true"),
             ("MAIL_SMIME_CERT_STORE_DIR", store.path().to_str().unwrap()),
         ]))
         .unwrap();
         let service = CryptoService::new(&config);
         let account = config.accounts["work"].clone();
+        // No HARVEST_CERTS key set: harvest is automatic in the S/MIME
+        // read path since the default flip.
         service.harvest_signer_cert(&account, Some(&cert_pem)).await;
         assert!(
             store.path().join("roundtrip@example.invalid.pem").exists(),

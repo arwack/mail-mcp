@@ -873,8 +873,12 @@ The SMTP send tools sign and/or encrypt transparently:
 MAIL_SMIME_<ID>_SIGN=true               # signing capability (opaque SHA-256)
 MAIL_SMIME_<ID>_SIGN_DEFAULT=true       # sign unless smime_sign says otherwise
 MAIL_SMIME_<ID>_ENCRYPT_DEFAULT=true    # encrypt unless smime_encrypt says otherwise
-MAIL_SMIME_<ID>_HARVEST_CERTS=true      # collect recipient certs from incoming signed mail
 ```
+
+Verified signer certificates of incoming S/MIME mail are harvested
+automatically into the recipient store (`MAIL_SMIME_<ID>_HARVEST_CERTS=false`
+opts out) — that is how correspondents you only read via mail-mcp become
+encryptable, even though their certificates never reach the macOS keychain.
 
 Recipients are looked up per send: macOS keychain first (`security
 find-certificate`, most current certificate wins), then the harvest store
