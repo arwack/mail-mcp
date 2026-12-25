@@ -3951,7 +3951,7 @@ impl MailImapServer {
                 .map(|h| h.get_value())
         };
 
-        let original_from = get_header("From").unwrap_or_default();
+        let original_from = normalize_header_address(&get_header("From").unwrap_or_default());
         let original_to = get_header("To").unwrap_or_default();
         let original_cc = get_header("Cc");
         let original_subject = get_header("Subject").unwrap_or_default();
@@ -3980,7 +3980,7 @@ impl MailImapServer {
             let mut recipients = vec![original_from.clone()];
             for addr in original_to.split(',').map(str::trim) {
                 if !addr.is_empty() && !addr.to_ascii_lowercase().contains(&self_email) {
-                    recipients.push(addr.to_owned());
+                    recipients.push(normalize_header_address(addr));
                 }
             }
             recipients
@@ -3994,7 +3994,7 @@ impl MailImapServer {
                 .split(',')
                 .map(str::trim)
                 .filter(|a| !a.is_empty() && !a.to_ascii_lowercase().contains(&self_email))
-                .map(String::from)
+                .map(normalize_header_address)
                 .collect()
         } else {
             vec![]
@@ -5343,6 +5343,23 @@ fn validate_email_recipients(addrs: &[String], field: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Normalize an address taken from a mail header for reuse as a recipient
+/// or sender: lettre accepts `"a@b"` and `"Name <a@b>"`, but NOT the
+/// bracket-only form `"<a@b>"` — which is exactly what lettre itself
+/// serializes for a From without a display name, so replying to such mail
+/// would fail addressing. The bracket-only form is stripped to the bare
+/// address; every other shape passes through untouched.
+fn normalize_header_address(value: &str) -> String {
+    let trimmed = value.trim();
+    if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+        && !inner.contains(['<', '>'])
+        && inner.contains('@')
+    {
+        return inner.trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
 /// Reject email fields that contain tool-call wrapper syntax or pseudo-tags
 /// for body_text / body_html. This is the hard server-side enforcement of the
 /// HARD RULES in the MCP server instructions: prompt-based hardening alone
@@ -6150,6 +6167,34 @@ mod tests {
 
     // --- message_retrieved_summary -----------------------------------------
 
+    // --- normalize_header_address -------------------------------------------
+
+    #[test]
+    fn bracket_only_from_becomes_a_bare_recipient() {
+        // lettre serializes a From without display name exactly like this
+        // — and then rejects it as a recipient. Replying to such mail
+        // must strip the brackets.
+        assert_eq!(
+            super::normalize_header_address("<arno.wacker@unibw.de>"),
+            "arno.wacker@unibw.de"
+        );
+        // Display-name form passes through (lettre accepts it as-is).
+        assert_eq!(
+            super::normalize_header_address("Arno Wacker <a@b.de>"),
+            "Arno Wacker <a@b.de>"
+        );
+        // Bare addresses and garbage pass through untouched (validation
+        // happens where it belongs, at the composition boundary).
+        assert_eq!(super::normalize_header_address("a@b.de"), "a@b.de");
+        assert_eq!(
+            super::normalize_header_address("<no-at-sign>"),
+            "<no-at-sign>"
+        );
+        assert_eq!(
+            super::normalize_header_address("<we<ird>@x.de"),
+            "<we<ird>@x.de"
+        );
+    }
     /// Minimal `imap_get_message` response body for summary tests: a message
     /// object with the fields the summary inspects.
     fn message_response(
