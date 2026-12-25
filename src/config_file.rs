@@ -1027,7 +1027,7 @@ fn mail_config_file_from_env() -> AppResult<Option<String>> {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     home_from(
         std::env::var_os("HOME").as_deref(),
         std::env::var_os("USERPROFILE").as_deref(),
@@ -1132,6 +1132,7 @@ const GLOBAL_KEYS: &[&str] = &[
     "MAIL_MCP_HTTP_PATH",
     "MAIL_UPDATE_CHECK",
     "MAIL_CRYPTO_TIMEOUT_MS",
+    "MAIL_SMIME_CERT_STORE_DIR",
 ];
 
 const IMAP_ENV_SUFFIXES: &[&str] = &["HOST", "PORT", "SECURE", "USER", "PASS"];
@@ -1160,6 +1161,8 @@ const SMIME_ENV_SUFFIXES: &[&str] = &[
     "ENABLED",
     "SIGN",
     "SIGN_DEFAULT",
+    "ENCRYPT_DEFAULT",
+    "HARVEST_CERTS",
     "SIGNER_SKID",
     "KEY",
     "PASS",

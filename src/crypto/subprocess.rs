@@ -82,7 +82,7 @@ impl SecurityCmsBackend {
 
 /// The `openssl` binary: absolute on macOS (launchd-proof), PATH lookup
 /// elsewhere.
-fn openssl_bin() -> PathBuf {
+pub(in crate::crypto) fn openssl_bin() -> PathBuf {
     if cfg!(target_os = "macos") {
         PathBuf::from("/usr/bin/openssl")
     } else {
@@ -215,6 +215,80 @@ fn parse_not_after(value: &str) -> Option<i64> {
     None
 }
 
+/// Certificate `notAfter` as a unix timestamp (`openssl x509 -noout
+/// -enddate`), for recipient-certificate ranking. `None` when the
+/// certificate cannot be parsed — the caller treats that as unusable.
+pub(in crate::crypto) async fn cert_not_after(cert_pem: &[u8], timeout: Duration) -> Option<i64> {
+    let out = run_helper(
+        &openssl_bin(),
+        &[
+            "x509".to_owned(),
+            "-noout".to_owned(),
+            "-enddate".to_owned(),
+        ],
+        Some(cert_pem.to_vec()),
+        &[],
+        timeout,
+    )
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("notAfter="))?;
+    parse_not_after(value)
+}
+
+/// Encrypt a MIME entity as S/MIME `enveloped-data` (CMS DER) for a set of
+/// recipient certificates (PEM): `openssl smime -encrypt -aes256 -binary`.
+/// AES-256 matches the Apple-Mail default; `-binary` keeps the entity
+/// bytes exact so the recipient's decrypt is byte-identical to what was
+/// encrypted (the same reasoning as opaque signing). Pure public-key
+/// operation — no key material or account backend involved, works on
+/// every platform with an `openssl`.
+pub(in crate::crypto) async fn encrypt_enveloped_openssl(
+    entity: &[u8],
+    recipient_certs: &[Vec<u8>],
+    timeout: Duration,
+) -> Result<Vec<u8>, CryptoStepError> {
+    if recipient_certs.is_empty() {
+        return Err(CryptoStepError::new(
+            CryptoErrorKind::NotFound,
+            "S/MIME encryption needs at least one recipient certificate",
+        ));
+    }
+    let input = write_temp_file(entity).await?;
+    let mut cert_files = Vec::new();
+    for cert in recipient_certs {
+        cert_files.push(write_temp_file(cert).await?);
+    }
+    let mut args = vec![
+        "smime".to_owned(),
+        "-encrypt".to_owned(),
+        "-aes256".to_owned(),
+        "-binary".to_owned(),
+        "-outform".to_owned(),
+        "DER".to_owned(),
+        "-in".to_owned(),
+        input.path().display().to_string(),
+    ];
+    for file in &cert_files {
+        args.push(file.path().display().to_string());
+    }
+    let out = run_helper(&openssl_bin(), &args, None, &[], timeout).await?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Err(CryptoStepError::new(
+        CryptoErrorKind::ProcessFailed,
+        format!("openssl encrypt failed: {reason}"),
+    ))
+}
+
 /// Pick the best signing candidate: not expired (latest expiration first);
 /// among equally valid ones the latest `notAfter` wins. Expired candidates
 /// only surface when nothing else exists (reported as an error by the
@@ -261,8 +335,62 @@ fn classify_openssl_verify_failure(stderr: &[u8]) -> SignatureStatus {
     }
 }
 
+/// Parse signer facts from a certificate file written by
+/// `openssl smime -verify -signer <path>`: the `CN <email>` signer string
+/// and the certificate PEM (harvest source for the recipient cert store).
+/// Any parse problem is non-fatal — the signature is still verified, the
+/// signer is simply unknown.
+async fn signer_facts_from_cert_file(
+    path: &std::path::Path,
+    timeout: Duration,
+) -> (Option<String>, Option<Vec<u8>>) {
+    let cert_pem = match tokio::fs::read(path).await {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => return (None, None),
+    };
+    let info_args = vec![
+        "x509".to_owned(),
+        "-noout".to_owned(),
+        "-subject".to_owned(),
+        "-nameopt".to_owned(),
+        "sep_multiline".to_owned(),
+        "-email".to_owned(),
+    ];
+    let Ok(info_out) = run_helper(
+        &openssl_bin(),
+        &info_args,
+        Some(cert_pem.clone()),
+        &[],
+        timeout,
+    )
+    .await
+    else {
+        return (None, Some(cert_pem));
+    };
+    if !info_out.status.success() {
+        return (None, Some(cert_pem));
+    }
+    // Reuse the key-file facts parser: (cn, emails, not_after, fingerprint).
+    let signer = parse_cert_facts(&info_out.stdout).map(|(cn, emails, _, _)| {
+        let email = emails.first();
+        match (cn.is_empty(), email) {
+            (false, Some(email)) => format!("{cn} <{email}>"),
+            (false, None) => cn,
+            (true, Some(email)) => email.clone(),
+            (true, None) => String::new(),
+        }
+    });
+    let signer = match signer {
+        Some(s) if !s.is_empty() => Some(s),
+        _ => None,
+    };
+    (signer, Some(cert_pem))
+}
+
 /// Verify an opaque S/MIME `signed-data` payload with openssl: on success
 /// the content is printed to stdout and the signature digest is valid.
+/// `-signer` exports the signer certificate (PEM) — the harvest source for
+/// the recipient cert store and the basis of the signer facts.
 /// Returns `Ok(outcome)` or the raw command failure for the caller to
 /// classify.
 async fn signed_content_openssl(
@@ -270,6 +398,9 @@ async fn signed_content_openssl(
     timeout: Duration,
 ) -> Result<DecryptOutcome, (CryptoErrorKind, Vec<u8>, Vec<u8>)> {
     let input = write_temp_file(der)
+        .await
+        .map_err(|e| (e.kind, Vec::new(), e.message.into_bytes()))?;
+    let signer_cert = write_temp_file(b"")
         .await
         .map_err(|e| (e.kind, Vec::new(), e.message.into_bytes()))?;
     let args = vec![
@@ -280,16 +411,21 @@ async fn signed_content_openssl(
         "DER".to_owned(),
         "-in".to_owned(),
         input.path().display().to_string(),
+        "-signer".to_owned(),
+        signer_cert.path().display().to_string(),
     ];
     let out = run_helper(&openssl_bin(), &args, None, &[], timeout)
         .await
         .map_err(|e| (e.kind, Vec::new(), e.message.into_bytes()))?;
     if out.status.success() {
+        let (signer, signer_cert_pem) =
+            signer_facts_from_cert_file(signer_cert.path(), timeout).await;
         return Ok(DecryptOutcome {
             content: out.stdout,
             signature: Some(SignatureInfo {
                 status: SignatureStatus::Verified,
-                signer: None,
+                signer,
+                signer_cert_pem,
             }),
         });
     }
@@ -305,24 +441,32 @@ async fn signed_content_openssl(
 /// separate, future step); the signature digest over the content is fully
 /// checked. Digest/signature failures are reported as an invalid signature
 /// (`Ok(Bad)`), not as an operational error — the invalidity is the
-/// information. Cross-platform: works wherever `openssl` exists.
+/// information. `-signer` exports the signer certificate (PEM) on success
+/// — the harvest source for the recipient cert store. Cross-platform:
+/// works wherever `openssl` exists.
 async fn verify_clear_signed_openssl(
     raw_mime: &[u8],
     timeout: Duration,
 ) -> Result<SignatureInfo, CryptoStepError> {
     let mail_file = write_temp_file(raw_mime).await?;
+    let signer_cert = write_temp_file(b"").await?;
     let args = vec![
         "smime".to_owned(),
         "-verify".to_owned(),
         "-noverify".to_owned(),
         "-in".to_owned(),
         mail_file.path().display().to_string(),
+        "-signer".to_owned(),
+        signer_cert.path().display().to_string(),
     ];
     let out = run_helper(&openssl_bin(), &args, None, &[], timeout).await?;
     if out.status.success() {
+        let (signer, signer_cert_pem) =
+            signer_facts_from_cert_file(signer_cert.path(), timeout).await;
         return Ok(SignatureInfo {
             status: SignatureStatus::Verified,
-            signer: None,
+            signer,
+            signer_cert_pem,
         });
     }
     let status = classify_openssl_verify_failure(&out.stderr);
@@ -330,6 +474,7 @@ async fn verify_clear_signed_openssl(
         return Ok(SignatureInfo {
             status,
             signer: None,
+            signer_cert_pem: None,
         });
     }
     let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -378,6 +523,7 @@ impl DecryptBackend for SecurityCmsBackend {
                         signature: Some(SignatureInfo {
                             status,
                             signer: None,
+                            signer_cert_pem: None,
                         }),
                     })
                 }
@@ -1230,18 +1376,21 @@ fn classify_gpg_signature(stderr: &[u8]) -> Option<SignatureInfo> {
             return Some(SignatureInfo {
                 status: SignatureStatus::Verified,
                 signer: Some(signer),
+                signer_cert_pem: None,
             });
         }
         if line.contains("Can't check signature") {
             return Some(SignatureInfo {
                 status: SignatureStatus::Unverified,
                 signer: None,
+                signer_cert_pem: None,
             });
         }
         if line.contains("BAD signature") || line.contains("BADsignature") {
             return Some(SignatureInfo {
                 status: SignatureStatus::Bad,
                 signer: None,
+                signer_cert_pem: None,
             });
         }
     }
@@ -1325,16 +1474,18 @@ async fn read_keychain_password(
     }
 }
 
-struct CommandOutput {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    status: std::process::ExitStatus,
+pub(in crate::crypto) struct CommandOutput {
+    pub(in crate::crypto) stdout: Vec<u8>,
+    pub(in crate::crypto) stderr: Vec<u8>,
+    pub(in crate::crypto) status: std::process::ExitStatus,
 }
 
 /// Write bytes to a 0600 temp file for helper input. The file is deleted when
 /// the handle drops; only ciphertext (never plaintext) touches the disk.
 /// Callers must keep the returned handle alive while the helper reads it.
-async fn write_temp_file(bytes: &[u8]) -> Result<tempfile::NamedTempFile, CryptoStepError> {
+pub(in crate::crypto) async fn write_temp_file(
+    bytes: &[u8],
+) -> Result<tempfile::NamedTempFile, CryptoStepError> {
     let file = tempfile::Builder::new()
         .prefix("mail-mcp-crypto-")
         .rand_bytes(6)
@@ -1353,7 +1504,7 @@ async fn write_temp_file(bytes: &[u8]) -> Result<tempfile::NamedTempFile, Crypto
 /// The child is killed when the future is dropped (cancellation-safe) or
 /// when the timeout elapses. `extra_env` adds child environment variables
 /// (empty in production).
-async fn run_helper(
+pub(in crate::crypto) async fn run_helper(
     program: &Path,
     args: &[String],
     stdin: Option<Vec<u8>>,

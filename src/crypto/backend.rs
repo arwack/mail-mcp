@@ -72,6 +72,10 @@ pub struct SignatureInfo {
     pub status: SignatureStatus,
     /// Signer description (CN or uid) when the helper reports one
     pub signer: Option<String>,
+    /// Signer certificate PEM when the verification helper exported it.
+    /// Harvest source for the recipient cert store (`signer` facts are
+    /// parsed from this certificate); `None` keeps the read path inert.
+    pub signer_cert_pem: Option<Vec<u8>>,
 }
 
 /// Result of a successful decryption/extraction.

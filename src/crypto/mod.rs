@@ -19,6 +19,7 @@
 //! integration.
 
 pub mod backend;
+mod certs;
 pub mod detect;
 pub mod subprocess;
 
@@ -72,6 +73,15 @@ pub struct AccountCryptoConfig {
     pub sign_enabled: bool,
     /// Sign outgoing mail by default (`MAIL_SMIME_<ID>_SIGN_DEFAULT`)
     pub sign_default: bool,
+    /// Encrypt outgoing mail by default (`MAIL_SMIME_<ID>_ENCRYPT_DEFAULT`).
+    /// Fail-closed at send time: a recipient without a usable certificate
+    /// fails the send (name the address, the agent decides) — a default
+    /// must never silently fall back to plaintext.
+    pub encrypt_default: bool,
+    /// Harvest verified signer certificates from incoming S/MIME into the
+    /// recipient cert store (`MAIL_SMIME_<ID>_HARVEST_CERTS`), keyed by the
+    /// certificate's own email address.
+    pub harvest_certs: bool,
     /// Pinned signer certificate (`MAIL_SMIME_<ID>_SIGNER_SKID`,
     /// `security find-identity` hash); unset = auto-selection by From
     pub signer_skid: Option<String>,
@@ -115,6 +125,9 @@ pub struct CryptoConfig {
     pub accounts: BTreeMap<String, AccountCryptoConfig>,
     /// Subprocess wall-clock budget in milliseconds
     pub timeout_ms: u64,
+    /// Recipient certificate store location
+    /// (`MAIL_SMIME_CERT_STORE_DIR`, default `~/.mail-mcp/smime-certs/`)
+    pub cert_store_dir: Option<std::path::PathBuf>,
 }
 
 impl CryptoConfig {
@@ -134,8 +147,20 @@ impl CryptoConfig {
         // `MAIL_SMIME_<ID>_SIGN` (capability) is discovered as its own
         // segment suffix — deliberately NOT `..._SIGN_ENABLED`, which the
         // segment scanner would mis-parse as a phantom `<ID>_SIGN` segment.
+        // `ENCRYPT_DEFAULT`/`HARVEST_CERTS` discover accounts that use the
+        // outgoing/harvest paths without opting into the read path.
         let mut segments = segments_with_suffix(settings, "MAIL_SMIME_", "ENABLED");
         segments.extend(segments_with_suffix(settings, "MAIL_SMIME_", "SIGN"));
+        segments.extend(segments_with_suffix(
+            settings,
+            "MAIL_SMIME_",
+            "ENCRYPT_DEFAULT",
+        ));
+        segments.extend(segments_with_suffix(
+            settings,
+            "MAIL_SMIME_",
+            "HARVEST_CERTS",
+        ));
         segments.sort();
         segments.dedup();
         for segment in segments {
@@ -152,6 +177,16 @@ impl CryptoConfig {
             account.sign_default = crate::config::parse_bool_setting(
                 settings,
                 &format!("{prefix}SIGN_DEFAULT"),
+                false,
+            )?;
+            account.encrypt_default = crate::config::parse_bool_setting(
+                settings,
+                &format!("{prefix}ENCRYPT_DEFAULT"),
+                false,
+            )?;
+            account.harvest_certs = crate::config::parse_bool_setting(
+                settings,
+                &format!("{prefix}HARVEST_CERTS"),
                 false,
             )?;
             account.signer_skid =
@@ -195,9 +230,15 @@ impl CryptoConfig {
             DEFAULT_CRYPTO_TIMEOUT_MS,
         )?;
 
+        let cert_store_dir = setting_value(settings, "MAIL_SMIME_CERT_STORE_DIR")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+
         Ok(Self {
             accounts,
             timeout_ms,
+            cert_store_dir,
         })
     }
 
@@ -299,6 +340,21 @@ pub struct Resolution {
     pub inner: Option<Arc<Vec<u8>>>,
 }
 
+/// The bare, lower-cased address from an email field that may carry a
+/// display name (`"Name <a@b>"` → `a@b`; `a@b` stays `a@b`). Send-tool
+/// validation only requires an `@`, so display-name forms can arrive.
+fn bare_address(raw: &str) -> String {
+    let raw = raw.trim();
+    let bare = if let Some(start) = raw.find('<')
+        && let Some(end) = raw[start..].find('>')
+    {
+        raw[start + 1..start + end].trim()
+    } else {
+        raw
+    };
+    bare.to_ascii_lowercase()
+}
+
 /// Crypto metadata block attached to send-tool responses when the outgoing
 /// message was S/MIME-signed. Absent otherwise — deployments without signing
 /// see byte-identical responses.
@@ -306,8 +362,17 @@ pub struct Resolution {
 pub struct SendCryptoBlock {
     /// Crypto scheme: `smime`
     pub scheme: String,
-    /// The message was signed (always `true` when this block is present)
+    /// The message was signed (true for signed and sign-then-enveloped
+    /// mail)
     pub signed: bool,
+    /// The message was S/MIME-encrypted (enveloped-data) for the
+    /// recipients in [`Self::recipients`]
+    #[serde(default)]
+    pub encrypted: bool,
+    /// Recipient addresses the message was encrypted for (lower-cased,
+    /// deduplicated; bounded by the send-tool recipient limits)
+    #[serde(default)]
+    pub recipients: Vec<String>,
     /// Signer common name
     pub signer_cn: Option<String>,
     /// Signer email address (the From address the identity was matched for)
@@ -386,11 +451,45 @@ fn split_message_entity(rfc822: &[u8]) -> Option<MessageParts> {
     })
 }
 
+/// The MIME entity bytes (entity headers + body) that S/MIME signing and
+/// encryption operate on — the same bytes `sign_outgoing` signs.
+fn rebuild_entity(parts: &MessageParts) -> Vec<u8> {
+    let mut entity = Vec::new();
+    for (name, value) in &parts.entity_headers {
+        entity.extend_from_slice(name.as_bytes());
+        entity.extend_from_slice(b": ");
+        entity.extend_from_slice(value.as_bytes());
+        entity.extend_from_slice(b"\r\n");
+    }
+    entity.extend_from_slice(b"\r\n");
+    entity.extend_from_slice(&parts.body);
+    entity
+}
+
 /// Wrap the CMS DER of an opaque signed message in the outer mail: the
 /// original transport headers + `application/pkcs7-mime; smime-type=
 /// signed-data` + base64 body (CRLF line breaks — the Apple-Mail verified
 /// `send_signed.py` layout).
 fn wrap_signed_message(transport_headers: &[(String, String)], der: &[u8]) -> Vec<u8> {
+    wrap_pkcs7_mime(transport_headers, der, "signed-data")
+}
+
+/// Wrap the CMS DER of an enveloped-data message in the outer mail — the
+/// same pkcs7-mime layout as signing, with `smime-type=enveloped-data`
+/// (the structure Apple Mail produces for encrypted mail and the shape
+/// our own read path detects and decrypts).
+fn wrap_enveloped_message(transport_headers: &[(String, String)], der: &[u8]) -> Vec<u8> {
+    wrap_pkcs7_mime(transport_headers, der, "enveloped-data")
+}
+
+/// Shared pkcs7-mime wrapper: transport headers +
+/// `application/pkcs7-mime; name="smime.p7m"; smime-type=<type>` +
+/// base64-encoded CMS DER (76-column CRLF lines).
+fn wrap_pkcs7_mime(
+    transport_headers: &[(String, String)],
+    der: &[u8],
+    smime_type: &str,
+) -> Vec<u8> {
     use std::fmt::Write as _;
 
     let encoded = base64::engine::general_purpose::STANDARD.encode(der);
@@ -400,7 +499,7 @@ fn wrap_signed_message(transport_headers: &[(String, String)], der: &[u8]) -> Ve
     }
     let _ = writeln!(
         wrapped,
-        "Content-Type: application/pkcs7-mime; name=\"smime.p7m\"; smime-type=signed-data\r"
+        "Content-Type: application/pkcs7-mime; name=\"smime.p7m\"; smime-type={smime_type}\r"
     );
     let _ = writeln!(wrapped, "Content-Transfer-Encoding: base64\r");
     let _ = writeln!(
@@ -449,6 +548,8 @@ pub struct CryptoService {
     timeout: Duration,
     cache: Mutex<HashMap<String, CacheEntry>>,
     signer_cache: Mutex<HashMap<String, SignerCacheEntry>>,
+    /// Recipient certificate store (harvest target + encryption source).
+    cert_store: certs::RecipientCertStore,
 }
 
 impl CryptoService {
@@ -503,7 +604,23 @@ impl CryptoService {
             timeout: Duration::from_millis(config.timeout_ms.max(1)),
             cache: Mutex::new(HashMap::new()),
             signer_cache: Mutex::new(HashMap::new()),
+            cert_store: certs::RecipientCertStore::new(config.cert_store_dir.clone()),
         }
+    }
+
+    /// Store the signer certificate of a verified incoming message for
+    /// future outgoing encryption (`MAIL_SMIME_<ID>_HARVEST_CERTS=true`).
+    /// Keyed by the certificate's own email address — never the `From`
+    /// header (a verified signature under a spoofed From must not poison
+    /// the store for that address).
+    async fn harvest_signer_cert(&self, account: &AccountCryptoConfig, cert_pem: Option<&[u8]>) {
+        if !account.harvest_certs {
+            return;
+        }
+        let Some(cert_pem) = cert_pem else {
+            return;
+        };
+        let _ = self.cert_store.harvest(cert_pem, self.timeout).await;
     }
 
     /// The S/MIME backend for an account: the openssl file backend when
@@ -583,6 +700,21 @@ impl CryptoService {
         }
     }
 
+    /// Resolve the effective encrypt decision. Explicit `true` enters the
+    /// encryption path (and fails closed when a recipient has no usable
+    /// certificate); the account default (`MAIL_SMIME_<ID>_ENCRYPT_DEFAULT`)
+    /// applies when the request is `None`. No capability downgrade: the
+    /// fail-closed send-site error names the missing recipients, so a
+    /// default can never silently fall back to plaintext.
+    pub fn encrypt_decision(&self, account_id: &str, requested: Option<bool>) -> bool {
+        match self.accounts.get(account_id) {
+            Some(account) => requested.unwrap_or(account.encrypt_default),
+            // Unknown to crypto config: only an explicit request enters
+            // the encryption path (which then fails closed).
+            None => requested == Some(true),
+        }
+    }
+
     /// Run the crypto pipeline for one raw message.
     ///
     /// Returns `None` when the account has no crypto config or the message
@@ -641,20 +773,27 @@ impl CryptoService {
         // parsing — nothing to decrypt or extract. Only the signature
         // status is added, verified over the whole raw message. Operational
         // verification errors keep the original view plus a failure_reason
-        // (fail-open).
+        // (fail-open). The signer facts come from the exported signer
+        // certificate (`-signer`), the same source the harvest uses.
         if detected.kind == detect::CryptoKind::SmimeClearSigned {
-            let (verified, failure_reason_field) =
+            let (verified, failure_reason_field, signer) =
                 match backend.smime_verify_clear_signed(raw, self.timeout).await {
-                    Ok(info) => (
-                        match info.status {
+                    Ok(info) => {
+                        if info.status == backend::SignatureStatus::Verified {
+                            self.harvest_signer_cert(account, info.signer_cert_pem.as_deref())
+                                .await;
+                        }
+                        let verified = match info.status {
                             backend::SignatureStatus::Verified => Some(true),
                             backend::SignatureStatus::Bad => Some(false),
                             backend::SignatureStatus::Unverified => None,
-                        },
-                        None,
-                    ),
-                    Err(error) => (None, Some(failure_reason(error))),
+                        };
+                        (verified, None, info.signer)
+                    }
+                    Err(error) => (None, Some(failure_reason(error)), None),
                 };
+            let (signer_cn, signer_email) =
+                signer.as_deref().map(split_signer).unwrap_or((None, None));
             return Some(Resolution {
                 block: CryptoBlock {
                     scheme: detected.kind.scheme().to_owned(),
@@ -662,8 +801,8 @@ impl CryptoService {
                     decrypted: false,
                     signed: Some(true),
                     verified,
-                    signer_cn: None,
-                    signer_email: None,
+                    signer_cn,
+                    signer_email,
                     failure_reason: failure_reason_field,
                     original_part_id: detected.part_id.clone(),
                     inner_part_prefix: INNER_PART_PREFIX.to_owned(),
@@ -745,6 +884,14 @@ impl CryptoService {
         }
 
         let signature = signature.as_ref();
+        // Harvest the (verified) signer certificate for future outgoing
+        // encryption. Unverified/bad signatures never enter the store.
+        if let Some(info) = signature
+            && info.status == backend::SignatureStatus::Verified
+        {
+            self.harvest_signer_cert(account, info.signer_cert_pem.as_deref())
+                .await;
+        }
         let (signer_cn, signer_email) = signature
             .and_then(|s| s.signer.as_deref())
             .map(split_signer)
@@ -875,15 +1022,7 @@ impl CryptoService {
         let parts = split_message_entity(rfc822).ok_or_else(|| {
             AppError::invalid("cannot sign: built message is not parseable RFC822".to_owned())
         })?;
-        let mut entity = Vec::new();
-        for (name, value) in &parts.entity_headers {
-            entity.extend_from_slice(name.as_bytes());
-            entity.extend_from_slice(b": ");
-            entity.extend_from_slice(value.as_bytes());
-            entity.extend_from_slice(b"\r\n");
-        }
-        entity.extend_from_slice(b"\r\n");
-        entity.extend_from_slice(&parts.body);
+        let entity = rebuild_entity(&parts);
 
         let der = self
             .smime_backend_for(account_id)
@@ -897,6 +1036,8 @@ impl CryptoService {
         let block = SendCryptoBlock {
             scheme: "smime".to_owned(),
             signed: true,
+            encrypted: false,
+            recipients: Vec::new(),
             signer_cn: (!identity.cn.is_empty()).then(|| identity.cn.clone()),
             signer_email: Some(identity.email.clone()),
             signer_key_id: Some(identity.key_id.clone()),
@@ -905,6 +1046,142 @@ impl CryptoService {
             auto_selected: Some(identity.auto_selected),
             expires_at: identity.expires_at.clone(),
         };
+        Ok(Some((wrapped, block)))
+    }
+
+    /// Apply outgoing S/MIME crypto to a built message: signing,
+    /// encryption, or both (sign-then-envelop — the Apple-Mail flow and
+    /// the mirror image of the Ruhl-style mail the read path decrypts).
+    ///
+    /// `sign_requested`/`encrypt_requested` are the agent's explicit
+    /// `smime_sign`/`smime_encrypt` values; decisions follow
+    /// [`Self::sign_decision`]/[`Self::encrypt_decision`]. Returns
+    /// `Ok(None)` when neither path applies. **Fail-closed:** encryption
+    /// with a recipient lacking a usable certificate aborts the send with
+    /// the addresses named — never a silent plaintext fallback.
+    pub async fn outgoing_crypto(
+        &self,
+        account_id: &str,
+        sign_requested: Option<bool>,
+        encrypt_requested: Option<bool>,
+        rfc822: &[u8],
+        from_email: &str,
+        recipient_emails: &[String],
+    ) -> AppResult<Option<(Vec<u8>, SendCryptoBlock)>> {
+        let wants_sign = self.sign_decision(account_id, sign_requested);
+        let wants_encrypt = self.encrypt_decision(account_id, encrypt_requested);
+        if !wants_encrypt {
+            // Signing alone keeps its existing path (including the
+            // capability downgrade for accounts without a signing backend).
+            return self
+                .sign_outgoing(account_id, sign_requested, rfc822, from_email)
+                .await;
+        }
+
+        // Resolve every recipient's certificate BEFORE touching the
+        // message: a partial recipient set would silently leak content to
+        // the unencrypted rest — fail closed with the addresses named.
+        let mut resolved: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for email in recipient_emails {
+            let email = bare_address(email);
+            if email.is_empty() || !seen.insert(email.clone()) {
+                continue;
+            }
+            match self.cert_store.recipient_cert(&email, self.timeout).await {
+                Ok(Some(cert)) => resolved.push((email, cert)),
+                Ok(None) => missing.push(email),
+                Err(error) => {
+                    return Err(AppError::invalid(format!(
+                        "cannot resolve an S/MIME certificate for '{email}': {}",
+                        error.message
+                    )));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return Err(AppError::invalid(format!(
+                "S/MIME encryption requested but no usable certificate for: {}. \
+                 Harvest certificates from incoming signed mail \
+                 (MAIL_SMIME_<ID>_HARVEST_CERTS=true) or send without encryption \
+                 (smime_encrypt=false)",
+                missing.join(", ")
+            )));
+        }
+
+        let (payload, mut block) = if wants_sign {
+            // Sign-then-envelop: the complete signed message (transport
+            // headers + pkcs7-mime entity) becomes the encrypted payload —
+            // what the recipient decrypts is the signed mail.
+            let (signed, block) = self
+                .sign_outgoing(account_id, Some(true), rfc822, from_email)
+                .await?
+                .ok_or_else(|| {
+                    AppError::invalid(
+                        "S/MIME sign-then-envelop requested but signing produced no result"
+                            .to_owned(),
+                    )
+                })?;
+            (signed, block)
+        } else {
+            let parts = split_message_entity(rfc822).ok_or_else(|| {
+                AppError::invalid(
+                    "cannot encrypt: built message is not parseable RFC822".to_owned(),
+                )
+            })?;
+            let entity = rebuild_entity(&parts);
+            let der = subprocess::encrypt_enveloped_openssl(
+                &entity,
+                &resolved
+                    .iter()
+                    .map(|(_, cert)| cert.clone())
+                    .collect::<Vec<_>>(),
+                self.timeout,
+            )
+            .await
+            .map_err(|error| {
+                AppError::invalid(format!("S/MIME encryption failed: {}", error.message))
+            })?;
+            let wrapped = wrap_enveloped_message(&parts.transport, &der);
+            return Ok(Some((
+                wrapped,
+                SendCryptoBlock {
+                    scheme: "smime".to_owned(),
+                    signed: false,
+                    encrypted: true,
+                    recipients: resolved.into_iter().map(|(email, _)| email).collect(),
+                    signer_cn: None,
+                    signer_email: None,
+                    signer_key_id: None,
+                    digest: String::new(),
+                    opaque: false,
+                    auto_selected: None,
+                    expires_at: None,
+                },
+            )));
+        };
+
+        // Sign-then-envelop: encrypt the signed message as one entity.
+        let parts = split_message_entity(&payload).ok_or_else(|| {
+            AppError::invalid("cannot encrypt: signed message is not parseable RFC822".to_owned())
+        })?;
+        let entity = rebuild_entity(&parts);
+        let der = subprocess::encrypt_enveloped_openssl(
+            &entity,
+            &resolved
+                .iter()
+                .map(|(_, cert)| cert.clone())
+                .collect::<Vec<_>>(),
+            self.timeout,
+        )
+        .await
+        .map_err(|error| {
+            AppError::invalid(format!("S/MIME encryption failed: {}", error.message))
+        })?;
+        block.encrypted = true;
+        block.recipients = resolved.into_iter().map(|(email, _)| email).collect();
+        let wrapped = wrap_enveloped_message(&parts.transport, &der);
         Ok(Some((wrapped, block)))
     }
 
@@ -1458,5 +1735,230 @@ hello\r\n\
         let text = String::from_utf8_lossy(&wrapped);
         assert!(text.contains("From: a@example.com"));
         assert!(text.contains("smime-type=signed-data"));
+    }
+
+    // --- phase 2b: outgoing encryption --------------------------------------
+
+    #[test]
+    fn encrypt_and_harvest_settings_parse() {
+        let config = CryptoConfig::load(&settings(&[
+            ("MAIL_SMIME_WORK_ENABLED", "true"),
+            ("MAIL_SMIME_WORK_ENCRYPT_DEFAULT", "true"),
+            ("MAIL_SMIME_WORK_HARVEST_CERTS", "true"),
+            ("MAIL_SMIME_CERT_STORE_DIR", "/tmp/cert-store"),
+        ]))
+        .unwrap();
+        let account = &config.accounts["work"];
+        assert!(account.encrypt_default);
+        assert!(account.harvest_certs);
+        assert_eq!(
+            config.cert_store_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/cert-store"))
+        );
+    }
+
+    #[test]
+    fn encrypt_decision_matrix() {
+        let config = CryptoConfig::load(&settings(&[
+            ("MAIL_SMIME_WORK_ENABLED", "true"),
+            ("MAIL_SMIME_WORK_ENCRYPT_DEFAULT", "true"),
+        ]))
+        .unwrap();
+        let service = CryptoService::new(&config);
+
+        // Default: follows MAIL_SMIME_<ID>_ENCRYPT_DEFAULT.
+        assert!(service.encrypt_decision("work", None));
+        // Explicit values win.
+        assert!(!service.encrypt_decision("work", Some(false)));
+        assert!(service.encrypt_decision("work", Some(true)));
+        // Unknown account: only an explicit request enters the path.
+        assert!(!service.encrypt_decision("other", None));
+        assert!(service.encrypt_decision("other", Some(true)));
+
+        // Account without encrypt default stays inert.
+        let config = CryptoConfig::load(&settings(&[("MAIL_SMIME_WORK_ENABLED", "true")])).unwrap();
+        let service = CryptoService::new(&config);
+        assert!(!service.encrypt_decision("work", None));
+    }
+
+    #[test]
+    fn wrap_enveloped_message_is_detected_by_the_read_path() {
+        // What we produce must be recognized by our own read path — the
+        // structural roundtrip guarantee for outgoing encryption.
+        let rfc822 = b"From: a@example.com\r\n\
+To: b@example.com\r\n\
+Subject: secret\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+classified\r\n";
+        let parts = super::split_message_entity(rfc822).expect("must split");
+        let der = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let wrapped = super::wrap_enveloped_message(&parts.transport, &der);
+        let text = String::from_utf8_lossy(&wrapped);
+        assert!(text.contains("smime-type=enveloped-data"));
+        let detected = super::detect::detect(&wrapped).expect("our own wrap must be detected");
+        assert_eq!(detected.kind, super::detect::CryptoKind::SmimeEnveloped);
+        assert_eq!(detected.payload, der);
+    }
+
+    #[test]
+    fn send_crypto_block_deserializes_the_pre_2b_shape() {
+        // Old blocks (phase 2a) carry no `encrypted`/`recipients` — the
+        // serde defaults keep consumers of archived responses working.
+        let json = serde_json::json!({
+            "scheme": "smime",
+            "signed": true,
+            "signer_cn": "Test User",
+            "signer_email": "a@example.com",
+            "signer_key_id": "ABC",
+            "digest": "SHA-256",
+            "opaque": true,
+            "auto_selected": true
+        });
+        let block: super::SendCryptoBlock = serde_json::from_value(json).unwrap();
+        assert!(block.signed);
+        assert!(!block.encrypted);
+        assert!(block.recipients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn outgoing_encryption_fails_closed_naming_missing_recipients() {
+        let store = tempfile::tempdir().expect("tempdir");
+        let config = CryptoConfig::load(&settings(&[
+            ("MAIL_SMIME_WORK_ENABLED", "true"),
+            ("MAIL_SMIME_CERT_STORE_DIR", store.path().to_str().unwrap()),
+        ]))
+        .unwrap();
+        let service = CryptoService::new(&config);
+
+        let rfc822 = b"From: a@example.com\r\n\
+To: nobody@example.invalid\r\n\
+Subject: t\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+hello\r\n";
+        let error = service
+            .outgoing_crypto(
+                "work",
+                None,
+                Some(true),
+                rfc822,
+                "a@example.com",
+                &["nobody@example.invalid".to_owned()],
+            )
+            .await
+            .unwrap_err();
+        let message = error.to_string().to_ascii_lowercase();
+        assert!(message.contains("nobody@example.invalid"), "got: {message}");
+        assert!(message.contains("smime_encrypt=false"), "got: {message}");
+    }
+
+    /// End-to-end phase 2b roundtrip with a throwaway certificate (same
+    /// style as the `openssl_file_backend_tests` — `openssl` is a standard
+    /// tool on every supported platform): harvest a verified-signer-style
+    /// certificate into the store, encrypt a message for its address, and
+    /// decrypt it back with the throwaway key — byte-identical MIME entity.
+    /// On macOS the keychain lookup runs first and finds nothing for the
+    /// `.invalid` address, exercising the file-store fallback.
+    #[tokio::test]
+    async fn harvest_then_encrypt_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+
+        let out = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "2",
+                "-nodes",
+                "-subj",
+                "/CN=Roundtrip Fixture/emailAddress=roundtrip@example.invalid",
+            ])
+            .output()
+            .expect("openssl spawn");
+        assert!(out.status.success(), "fixture generation failed");
+        let cert_pem = std::fs::read(&cert_path).unwrap();
+
+        // Store + harvest (keyed by the CERTIFICATE's email, not From).
+        let store = tempfile::tempdir().expect("tempdir");
+        let config = CryptoConfig::load(&settings(&[
+            ("MAIL_SMIME_WORK_ENABLED", "true"),
+            ("MAIL_SMIME_WORK_HARVEST_CERTS", "true"),
+            ("MAIL_SMIME_CERT_STORE_DIR", store.path().to_str().unwrap()),
+        ]))
+        .unwrap();
+        let service = CryptoService::new(&config);
+        let account = config.accounts["work"].clone();
+        service.harvest_signer_cert(&account, Some(&cert_pem)).await;
+        assert!(
+            store.path().join("roundtrip@example.invalid.pem").exists(),
+            "harvest must key the store by the certificate email"
+        );
+
+        // Outgoing encryption for the harvested recipient.
+        let rfc822 = b"From: sender@example.com\r\n\
+To: roundtrip@example.invalid\r\n\
+Subject: classified\r\n\
+Message-ID: <rt@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+the eagle lands at dawn\r\n";
+        let (wrapped, block) = service
+            .outgoing_crypto(
+                "work",
+                None,
+                Some(true),
+                rfc822,
+                "sender@example.com",
+                &["Roundtrip Fixture <roundtrip@example.invalid>".to_owned()],
+            )
+            .await
+            .expect("encryption")
+            .expect("result");
+        assert!(block.encrypted);
+        assert!(!block.signed);
+        assert_eq!(block.recipients, ["roundtrip@example.invalid"]);
+
+        // Our own read path recognizes the produced structure.
+        let detected = super::detect::detect(&wrapped).expect("our wrap must be detected");
+        assert_eq!(detected.kind, super::detect::CryptoKind::SmimeEnveloped);
+
+        // Decrypt back with the throwaway key: byte-identical MIME entity
+        // (the `-binary` guarantee).
+        let der_file = dir.path().join("payload.der");
+        std::fs::write(&der_file, &detected.payload).unwrap();
+        let out = std::process::Command::new("openssl")
+            .args([
+                "smime",
+                "-decrypt",
+                "-inform",
+                "DER",
+                "-in",
+                der_file.to_str().unwrap(),
+                "-recip",
+                cert_path.to_str().unwrap(),
+                "-inkey",
+                key_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("openssl decrypt spawn");
+        assert!(out.status.success(), "decrypt failed");
+        let parts = super::split_message_entity(rfc822).expect("must split");
+        let entity = super::rebuild_entity(&parts);
+        assert_eq!(
+            out.stdout, entity,
+            "decrypted entity must be byte-identical"
+        );
     }
 }

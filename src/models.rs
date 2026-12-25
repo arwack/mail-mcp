@@ -717,6 +717,16 @@ pub struct SmtpSendMessageInput {
     /// this message even if the account signs by default.
     #[serde(default)]
     pub smime_sign: Option<bool>,
+    /// Encrypt the message with S/MIME (enveloped-data, AES-256) for all
+    /// recipients (To, CC, BCC). `null` follows the account default
+    /// (`MAIL_SMIME_<ID>_ENCRYPT_DEFAULT`); `true` requires encryption and
+    /// fails closed when a recipient has no usable certificate (the error
+    /// names them — send with `smime_encrypt: false` if plaintext is
+    /// intended); `false` disables it for this message. With signing
+    /// requested at the same time the message is signed first, then the
+    /// signed message is encrypted (sign-then-envelop).
+    #[serde(default)]
+    pub smime_encrypt: Option<bool>,
 }
 
 /// Input: reply to an existing message via SMTP
@@ -752,6 +762,12 @@ pub struct SmtpReplyMessageInput {
     /// impossible); `false` disables it for this message.
     #[serde(default)]
     pub smime_sign: Option<bool>,
+    /// Encrypt the reply with S/MIME (enveloped-data, AES-256) for all
+    /// recipients. `null` follows the account default
+    /// (`MAIL_SMIME_<ID>_ENCRYPT_DEFAULT`); `true` fails closed when a
+    /// recipient has no usable certificate (the error names them).
+    #[serde(default)]
+    pub smime_encrypt: Option<bool>,
 }
 
 /// Input: forward an existing message via SMTP
@@ -783,6 +799,12 @@ pub struct SmtpForwardMessageInput {
     /// when impossible); `false` disables it for this message.
     #[serde(default)]
     pub smime_sign: Option<bool>,
+    /// Encrypt the forwarded message with S/MIME (enveloped-data,
+    /// AES-256) for all recipients. `null` follows the account default
+    /// (`MAIL_SMIME_<ID>_ENCRYPT_DEFAULT`); `true` fails closed when a
+    /// recipient has no usable certificate (the error names them).
+    #[serde(default)]
+    pub smime_encrypt: Option<bool>,
 }
 
 /// Input: verify SMTP account connectivity

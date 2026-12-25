@@ -153,7 +153,9 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
 - `src/server.rs`: MCP tool handlers, validation, business orchestration.
 - `src/crypto/`: opt-in S/MIME+PGP read-path decryption (`mod.rs` config/
   orchestration/cache, `detect.rs` pure structure detection, `backend.rs`
-  backend trait, `subprocess.rs` `security cms`/`gpg` helpers).
+  backend trait, `subprocess.rs` `security cms`/`gpg`/`openssl smime`
+  helpers, `certs.rs` recipient cert store + keychain source for outgoing
+  encryption).
 - `src/models.rs`: input/output DTOs and schema-bearing types.
 - `src/mime.rs`: message parsing, header/body extraction, sanitization.
 - `src/message_id.rs`: stable message id parse/encode logic.
@@ -353,6 +355,25 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   errors; decrypted content is never logged and cached in memory only
   (TTL/entry-capped). Platform parity (macOS + Linux) is complete for the
   read path and signing; upstream PR follows after the Linux live run.
+- `MAIL_SMIME_<ID>_ENCRYPT_DEFAULT` / `MAIL_SMIME_<ID>_HARVEST_CERTS` /
+  `MAIL_SMIME_CERT_STORE_DIR`: outgoing S/MIME encryption (phase 2b).
+  `smtp_*` send tools gain `smime_encrypt` (mirrors `smime_sign`;
+  sign-then-envelop when both — the Apple-Mail flow). Recipient certs
+  resolve macOS-keychain-first (`security find-certificate -e <email>
+  -p`, most current match wins: not expired, latest expiration — the
+  signer-selection policy), then the harvest store
+  (`MAIL_SMIME_CERT_STORE_DIR`, default `~/.mail-mcp/smime-certs/`,
+  `<email>.pem` — the only source on Linux). Harvest (`HARVEST_CERTS=true`)
+  stores the VERIFIED signer cert of incoming S/MIME during the read
+  path (`openssl smime -verify -signer <temp>`), keyed by the
+  CERTIFICATE's own email (never the `From` header — verified signature
+  under spoofed From must not poison the store), only currently-valid
+  certs, last verified mail wins. **Fail-closed:** a recipient without a
+  usable certificate aborts the send with the addresses named
+  (`smime_encrypt: false` is the explicit plaintext escape); no partial
+  encryption. Encryption itself is pure public-key (`openssl smime
+  -encrypt -aes256 -binary`, cross-platform, no account backend needed).
+  New keys are in `SMIME_ENV_SUFFIXES`/`GLOBAL_KEYS` (config_file.rs).
 
 ## Quick Pre-Commit Checklist
 

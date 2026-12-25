@@ -861,8 +861,32 @@ the original view is returned with the reason. Without these settings the
 server is completely unchanged — no extra tools, no schema difference, no
 subprocess ever spawned.
 
-S/MIME currently requires macOS (the private key never leaves the login
-keychain); PGP works wherever `gpg` is installed. See
+Verified incoming S/MIME also reports the signer (`signer_cn`/`signer_email`)
+and can harvest the signer certificate for outgoing encryption
+(`MAIL_SMIME_<ID>_HARVEST_CERTS=true`).
+
+### Outgoing S/MIME (optional)
+
+The SMTP send tools sign and/or encrypt transparently:
+
+```
+MAIL_SMIME_<ID>_SIGN=true               # signing capability (opaque SHA-256)
+MAIL_SMIME_<ID>_SIGN_DEFAULT=true       # sign unless smime_sign says otherwise
+MAIL_SMIME_<ID>_ENCRYPT_DEFAULT=true    # encrypt unless smime_encrypt says otherwise
+MAIL_SMIME_<ID>_HARVEST_CERTS=true      # collect recipient certs from incoming signed mail
+```
+
+Recipients are looked up per send: macOS keychain first (`security
+find-certificate`, most current certificate wins), then the harvest store
+(`~/.mail-mcp/smime-certs/`, `MAIL_SMIME_CERT_STORE_DIR` to relocate). A
+recipient without a usable certificate aborts the send with the address
+named — never a silent plaintext fallback; `smime_encrypt: false` is the
+explicit escape. With `smime_sign: true` at the same time the message is
+signed first, then the signed message is encrypted (sign-then-envelop).
+
+S/MIME signing uses the macOS keychain or file-based key material
+(`MAIL_SMIME_<ID>_KEY`, PKCS#12/PEM — platform parity with Linux); PGP
+works wherever `gpg` is installed. See
 [docs/tool-contract.md](docs/tool-contract.md#smime-and-pgp-read-path-optional).
 
 ### Bulk Operations (2 tools)

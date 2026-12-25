@@ -2256,25 +2256,28 @@ impl MailImapServer {
         }))
     }
 
-    /// Send an email via SMTP, applying transparent S/MIME signing when the
-    /// agent or the account default requests it. The unsigned flow is
-    /// exactly the classic `smtp::send_email` path (byte-identical);
-    /// signing builds the message first, signs the MIME entity (opaque,
-    /// SHA-256), wraps it in the pkcs7-mime structure and raw-sends the
-    /// result. Fail-closed: a requested-but-impossible signature aborts
-    /// the send — the message is never silently sent unsigned.
-    async fn send_email_with_signing(
+    /// Send an email via SMTP, applying transparent S/MIME crypto when the
+    /// agent or the account default requests it: signing (opaque SHA-256),
+    /// encryption (enveloped-data, recipient certificates from the cert
+    /// store), or both (sign-then-envelop). The plain flow is exactly the
+    /// classic `smtp::send_email` path (byte-identical); crypto builds the
+    /// message first, processes the MIME entity and raw-sends the result.
+    /// Fail-closed: a requested-but-impossible signature or a recipient
+    /// without a usable certificate aborts the send — the message is
+    /// never silently sent unsigned or unencrypted.
+    async fn send_email_with_crypto(
         &self,
         account_id: &str,
         composition: &smtp::EmailComposition,
         sign_requested: Option<bool>,
+        encrypt_requested: Option<bool>,
     ) -> AppResult<(smtp::SentMessage, Option<crate::crypto::SendCryptoBlock>)> {
         let smtp_config = self.config.get_smtp_account(account_id)?;
-        let wants_sign = self
-            .crypto
-            .as_ref()
-            .is_some_and(|service| service.sign_decision(account_id, sign_requested));
-        if !wants_sign {
+        let wants_crypto = self.crypto.as_ref().is_some_and(|service| {
+            service.sign_decision(account_id, sign_requested)
+                || service.encrypt_decision(account_id, encrypt_requested)
+        });
+        if !wants_crypto {
             let sent = smtp::send_email(
                 smtp_config,
                 self.token_manager.as_deref(),
@@ -2286,17 +2289,8 @@ impl MailImapServer {
             return Ok((sent, None));
         }
 
-        let service = self.crypto.as_ref().expect("wants_sign checked above");
+        let service = self.crypto.as_ref().expect("wants_crypto checked above");
         let built = smtp::build_sent_message(composition)?;
-        let (rfc822, block) = service
-            .sign_outgoing(account_id, sign_requested, &built.rfc822, &composition.from)
-            .await?
-            .ok_or_else(|| {
-                AppError::invalid(
-                    "S/MIME signing was requested but produced no signature (fail-closed)",
-                )
-            })?;
-
         let recipients: Vec<String> = composition
             .to
             .iter()
@@ -2304,6 +2298,22 @@ impl MailImapServer {
             .chain(&composition.bcc)
             .cloned()
             .collect();
+        let (rfc822, block) = service
+            .outgoing_crypto(
+                account_id,
+                sign_requested,
+                encrypt_requested,
+                &built.rfc822,
+                &composition.from,
+                &recipients,
+            )
+            .await?
+            .ok_or_else(|| {
+                AppError::invalid(
+                    "S/MIME processing was requested but produced no result (fail-closed)",
+                )
+            })?;
+
         smtp::send_raw_email(
             smtp_config,
             self.token_manager.as_deref(),
@@ -3860,7 +3870,12 @@ impl MailImapServer {
         };
 
         let (sent, crypto_block) = self
-            .send_email_with_signing(&input.account_id, &composition, input.smime_sign)
+            .send_email_with_crypto(
+                &input.account_id,
+                &composition,
+                input.smime_sign,
+                input.smime_encrypt,
+            )
             .await?;
 
         // Optionally save to Sent folder via IMAP
@@ -4010,7 +4025,12 @@ impl MailImapServer {
         };
 
         let (sent, crypto_block) = self
-            .send_email_with_signing(&input.account_id, &composition, input.smime_sign)
+            .send_email_with_crypto(
+                &input.account_id,
+                &composition,
+                input.smime_sign,
+                input.smime_encrypt,
+            )
             .await?;
 
         let saved_to_sent = if self.config.should_save_sent(&input.account_id) {
@@ -4124,7 +4144,12 @@ impl MailImapServer {
         };
 
         let (sent, crypto_block) = self
-            .send_email_with_signing(&input.account_id, &composition, input.smime_sign)
+            .send_email_with_crypto(
+                &input.account_id,
+                &composition,
+                input.smime_sign,
+                input.smime_encrypt,
+            )
             .await?;
 
         let saved_to_sent = if self.config.should_save_sent(&input.account_id) {

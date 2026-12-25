@@ -490,6 +490,9 @@ Optional S/MIME + PGP read path (per account; all default off — see
 - `MAIL_SMIME_<ACCOUNT>_ENABLED` (default `false`): transparent decryption of incoming S/MIME in `imap_get_message`/`imap_get_attachment`
 - `MAIL_SMIME_<ACCOUNT>_SIGN` (default `false`): S/MIME signing capability for the SMTP send tools (`smtp_send_message`/`smtp_reply_message`/`smtp_forward_message` gain the optional `smime_sign` parameter)
 - `MAIL_SMIME_<ACCOUNT>_SIGN_DEFAULT` (default `false`): sign outgoing mail automatically when the agent does not pass `smime_sign`
+- `MAIL_SMIME_<ACCOUNT>_ENCRYPT_DEFAULT` (default `false`): encrypt outgoing mail automatically (enveloped-data, AES-256) when the agent does not pass `smime_encrypt`. **Fail-closed:** when a recipient has no usable certificate, the send is aborted with the addresses named — a default never silently falls back to plaintext.
+- `MAIL_SMIME_<ACCOUNT>_HARVEST_CERTS` (default `false`): store the verified signer certificate of incoming S/MIME mail in the recipient cert store (`<cert-email>.pem`, keyed by the certificate's own email address — never the `From` header; only currently-valid certificates are stored, the last verified signed mail wins). Without a harvest there is usually no certificate to encrypt to.
+- `MAIL_SMIME_CERT_STORE_DIR` (default `~/.mail-mcp/smime-certs/`): recipient certificate store directory. At send time the certificate for a recipient is resolved from the macOS keychain first (`security find-certificate -e <email> -p`; with several matches the most current certificate wins: not expired, latest expiration) and then from this directory — the only source on Linux.
 - `MAIL_SMIME_<ACCOUNT>_SIGNER_SKID` (optional): pin the signer certificate by subject key ID (`security find-certificate -Z` value); unset = auto-selection (certificate matching the From address with a private key, not expired, latest expiration wins). **Fail-closed:** a requested-but-impossible signature aborts the send — never a silent unsigned fallback.
 - `MAIL_SMIME_<ACCOUNT>_KEY` (optional): path to file-based key material — a PKCS#12 bundle or a PEM file containing private key and certificate. Selects the `openssl smime` file backend for the account on any platform (the platform parity backend for Linux/Windows; accounts without it keep the macOS keychain backend). The PKCS#12 is unlocked once per process, the extracted key/cert PEM cached in memory; every helper invocation writes them to 0600 temp files (openssl needs paths).
 - `MAIL_SMIME_<ACCOUNT>_PASS` (optional): passphrase for the key file from the environment (fed to the openssl child via its environment for `-passin env:...` — never in argv, never logged).
@@ -585,6 +588,33 @@ optional `smime_sign` parameter:
   backend (sending never breaks; a one-time warning is logged at
   startup). An explicit `smime_sign: true` still fails closed with a
   clear message for such accounts.
+
+### Outgoing S/MIME Encryption (Optional)
+
+`smtp_send_message`, `smtp_reply_message` and `smtp_forward_message` gain
+the optional `smime_encrypt` parameter (mirroring `smime_sign`):
+
+- `smime_encrypt: null` follows the account default
+  (`MAIL_SMIME_<ACCOUNT>_ENCRYPT_DEFAULT`).
+- `smime_encrypt: true` encrypts the message (enveloped-data, AES-256,
+  Apple-Mail pkcs7-mime structure) for every recipient — To, CC and BCC
+  alike. `smime_sign: true` at the same time signs first and then
+  encrypts the signed message (sign-then-envelop, the Apple-Mail flow
+  and the mirror image of the Ruhl-style double layer the read path
+  decrypts).
+- **Fail-closed:** a recipient without a usable certificate aborts the
+  send before anything is sent, with the addresses named. The agent
+  decides: harvest the certificate (receive one signed mail with
+  `MAIL_SMIME_<ACCOUNT>_HARVEST_CERTS=true`), or send plaintext
+  explicitly (`smime_encrypt: false`). A partial encryption (encrypted
+  for some recipients only) is never attempted.
+- Recipient certificates resolve from the macOS keychain first
+  (`security find-certificate -e <email> -p`, most current match wins),
+  then from the harvest store (`MAIL_SMIME_CERT_STORE_DIR`, the only
+  source on Linux). Certificates must be valid with a one-hour margin.
+- The send response's `crypto` block gains `encrypted: true` and the
+  `recipients` list it was encrypted for; the unencrypted flow is
+  byte-identical to a build without the feature.
 
 Platform backends: S/MIME uses `/usr/bin/security cms -D` (macOS; the
 private key never leaves the login keychain) or `openssl smime` on
