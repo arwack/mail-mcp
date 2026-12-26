@@ -402,11 +402,22 @@ struct MessageParts {
 
 /// Split a built RFC822 message into its transport headers and the MIME
 /// entity that S/MIME signing covers (Content-Type / Content-Transfer-
-/// Encoding + body — exactly the `send_signed.py` reference structure).
-/// lettre serializes with LF line endings; hand-built or roundtripped
+/// Encoding / Content-Disposition + body — exactly the `send_signed.py`
+/// reference structure; Content-Disposition is an entity header per RFC
+/// 2183). lettre serializes with LF line endings; hand-built or roundtripped
 /// messages may carry CRLF — both are accepted, body bytes are preserved
 /// verbatim (opaque signing embeds them as-is, so verification is always
 /// self-consistent).
+///
+/// Content-Disposition MUST be classified as an entity header: in the
+/// sign-then-envelop flow the signed stage already carries a top-level
+/// `Content-Disposition: attachment; filename="smime.p7m"` (added by
+/// [`wrap_pkcs7_mime`]). Leaking it into `transport` would make the
+/// envelop stage emit the header twice — and duplicate singleton
+/// headers make strict MIME parsers reject the mail (regression
+/// 2026-12-25: the ansi Proxmox Mail Gateway flagged a sign-then-envelop
+/// test mail as `ambiguous content` and deferred it in its queue until
+/// the five-day bounce).
 fn split_message_entity(rfc822: &[u8]) -> Option<MessageParts> {
     let text = String::from_utf8_lossy(rfc822);
     let (header_block, body) = text
@@ -439,7 +450,9 @@ fn split_message_entity(rfc822: &[u8]) -> Option<MessageParts> {
         };
         let lower = name.to_ascii_lowercase();
         let entry = (name.to_owned(), value.trim().to_owned());
-        last_was_entity = lower == "content-type" || lower == "content-transfer-encoding";
+        last_was_entity = lower == "content-type"
+            || lower == "content-transfer-encoding"
+            || lower == "content-disposition";
         if last_was_entity {
             entity_headers.push(entry);
         } else {
@@ -1848,6 +1861,51 @@ classified\r\n";
         let detected = super::detect::detect(&wrapped).expect("our own wrap must be detected");
         assert_eq!(detected.kind, super::detect::CryptoKind::SmimeEnveloped);
         assert_eq!(detected.payload, der);
+    }
+
+    #[test]
+    fn sign_then_envelop_keeps_content_disposition_singleton() {
+        // Regression (2026-12-25): the signed stage's top-level
+        // Content-Disposition leaked into `transport`, and
+        // `wrap_pkcs7_mime` re-added its own — a duplicated singleton
+        // header. Proxmox Mail Gateway's MIME parser flags such mails
+        // as "ambiguous content" and (accept-broken-mime off) defers
+        // them until the five-day bounce — a sign-then-envelop test
+        // mail got stuck in the ansi PMG queue this way. Content-
+        // Disposition is a MIME entity header (RFC 2183), so the
+        // entity classification must claim it.
+        let signed_stage = b"From: a@example.com\r\n\
+To: b@example.com\r\n\
+Subject: secret\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: application/pkcs7-mime; name=\"smime.p7m\"; smime-type=signed-data\r\n\
+Content-Transfer-Encoding: base64\r\n\
+Content-Disposition: attachment; filename=\"smime.p7m\"\r\n\
+\r\n\
+TUlNRSBib2R5\r\n";
+        let parts = super::split_message_entity(signed_stage).expect("must split");
+        // The signed stage's Content-Disposition belongs to the entity.
+        assert!(
+            parts
+                .entity_headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-disposition"))
+        );
+        assert!(
+            !parts
+                .transport
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-disposition"))
+        );
+        // The enveloped outer mail must carry the header exactly once.
+        let der = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let wrapped = super::wrap_enveloped_message(&parts.transport, &der);
+        let text = String::from_utf8_lossy(&wrapped);
+        assert_eq!(
+            text.matches("Content-Disposition:").count(),
+            1,
+            "duplicate singleton header trips PMG's ambiguous-content check:\n{text}"
+        );
     }
 
     #[test]
