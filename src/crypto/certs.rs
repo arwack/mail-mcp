@@ -233,6 +233,9 @@ async fn keychain_certificates(
 /// Block content runs from `BEGIN` to the end of `END` plus its line
 /// break when present — the exact bytes `security find-certificate -p`
 /// prints, re-readable by openssl as-is.
+// macOS-keychain helper: consumed only by the cfg(macos) recipient path,
+// but its parsing logic is tested cross-platform.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn split_pem_certificates(data: &[u8]) -> Vec<Vec<u8>> {
     const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
     const END: &[u8] = b"-----END CERTIFICATE-----";
@@ -255,6 +258,9 @@ fn split_pem_certificates(data: &[u8]) -> Vec<Vec<u8>> {
     blocks
 }
 
+// macOS-keychain helper via `split_pem_certificates`; kept compiled for
+// its cross-platform tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -287,6 +293,18 @@ async fn keychain_recipient_cert(
         .max_by_key(|(ts, _)| *ts)
         .or_else(|| candidates.iter().max_by_key(|(ts, _)| *ts))
         .map(|(_, block)| block.clone()))
+}
+
+/// Non-macOS stub: there is no keychain, the harvest store is the only
+/// recipient-cert source on those platforms. The `cfg!` guard at the call
+/// site short-circuits before this can run; the stub exists so the shared
+/// call path compiles on all platforms.
+#[cfg(not(target_os = "macos"))]
+async fn keychain_recipient_cert(
+    _email: &str,
+    _timeout: Duration,
+) -> Result<Option<Vec<u8>>, CryptoStepError> {
+    Ok(None)
 }
 
 #[cfg(test)]

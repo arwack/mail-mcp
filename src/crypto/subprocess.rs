@@ -218,6 +218,8 @@ fn parse_not_after(value: &str) -> Option<i64> {
 /// Certificate `notAfter` as a unix timestamp (`openssl x509 -noout
 /// -enddate`), for recipient-certificate ranking. `None` when the
 /// certificate cannot be parsed — the caller treats that as unusable.
+// macOS-keychain helper: consumed only by the cfg(macos) recipient path.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(in crate::crypto) async fn cert_not_after(cert_pem: &[u8], timeout: Duration) -> Option<i64> {
     let out = run_helper(
         &openssl_bin(),

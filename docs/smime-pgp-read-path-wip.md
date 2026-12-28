@@ -135,6 +135,19 @@ operational verification error, reported via `failure_reason`).
   SKID parser read the extension header instead of the hex line (every
   cert reported the same garbage key id). Passphrases live in the GNOME
   Keyring (secret-tool), no plaintext env files.
+- 28.12. (Nova/Linux): **branch compiles on non-macOS again** — the
+  phase-2b `keychain_recipient_cert` call in `recipient_cert_impl` is
+  guarded by a runtime `cfg!` while the function itself is
+  `#[cfg(target_os = "macos")]`, so every non-macOS build failed with
+  E0425 (invisible on the macOS dev machine that produced phase 2b).
+  Fixed with a non-macOS stub returning `Ok(None)` (the `cfg!` guard
+  short-circuits before it can run; the harvest store stays the only
+  recipient-cert source on those platforms; macOS path untouched) and
+  `cfg_attr(allow(dead_code))` on the three keychain-only helpers,
+  mirroring the established `parse_identity_listing` pattern. No
+  behavior change; compile-time fix, regression guard is any Linux
+  build. Validated on Nova: fmt clean, clippy --all-targets clean,
+  318 tests green.
 
 ## Living tracker
 
